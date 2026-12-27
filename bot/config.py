@@ -59,15 +59,16 @@ LEGACY_CUBA_PASSIVE_WAIT_SEC = 900  # A号清古巴旧仓：先零费挂卖 15 �
 LEGACY_BOND_PASSIVE_WAIT_SEC = 900  # A号清 0.990+ 死债：先零费挂卖 15 分钟，未成且亏<=2跳直接解锁现金
 UTC_SPLIT_GUARD_MIN = 15          # UTC 00:00 切段前 15 分钟若当日大赚 >= +2% 暂缓新开仓
 
-# 零费被动双边做市（Spread Harvester）精选高流动低方差白名单（日成交 $70k–$556k，点差 0.5¢–1.5¢）
+# 零费被动双边做市（Spread Harvester）精选高流动低方差白名单（含 0.001 高频换手标与 0.01 宽点差标）
 # 注：含 CUBA 主题标会在零古巴轨道(Desk A)自动被 excluded_themes 过滤
 MM_WHITELIST: dict[str, str] = {
+    "will-the-us-invade-cuba-in-2026": "NO",
+    "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": "NO",
     "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506": "YES",
     "will-there-be-no-change-in-fed-interest-rates-after-the-january-2027-meeting-20260729233815505": "NO",
     "will-satoshi-move-any-bitcoin-by-june-30-2027": "NO",
     "will-jean-luc-mlenchon-win-the-2027-french-presidential-election": "NO",
     "israel-x-iran-ceasefire-continues-through-january-31-2027": "YES",
-    "will-the-us-invade-cuba-in-2026": "NO",
 }
 
 # 经核查存在结算规则争议、主观裁决或高方差赌博风险的硬排除清单

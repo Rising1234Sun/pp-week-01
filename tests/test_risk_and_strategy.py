@@ -208,7 +208,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         )
         self.assertFalse(any(a.symbol == m_invade.no.symbol for a in acts_a))
 
-        # 1-tick 改价验证：旧单挂 0.89 落后买一 0.90 仅 1 tick 时必须撤单重挂
+        # 1-tick 改价验证：旧单挂 0.89 落后买一 0.90 仅 1 tick 时必须追涨改价；盘口回踩我方已有 0.91 挂单时绝不逃跑撤单
         acts_reprice = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=90_000.0,
@@ -224,6 +224,22 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             profile=PROFILE_ALPHA_QUANT_MM,
         )
         self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "mm1" and a.reason == "mm_reprice_1tick" for a in acts_reprice))
+
+        acts_hold_on_dip = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=90_000.0,
+            positions={},
+            open_orders=[{"id": "mm2", "symbol": m_fed.yes.symbol, "side": "buy", "qty": "4000", "filled_qty": "0", "limit_price": "0.91"}],
+            markets=[m_fed],
+            opportunities=[],
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={},
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_QUANT_MM,
+        )
+        self.assertFalse(any(a.kind == "CANCEL" and a.order_id == "mm2" for a in acts_hold_on_dip))
 
         # 增量库存补挂卖单验证：已有 500 份卖单、总持仓增至 4000 份，应自动为剩余 3500 份补挂 0.91 零费卖单
         pos = {m_fed.yes.symbol: Position(m_fed.yes.symbol, 4000.0, "4000", 0.90, 3600.0, 0.90, 3600.0, 0.0)}
@@ -303,12 +319,12 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
 
         m_ai = make_market("will-openai-have-the-best-ai-model-at-the-end-of-december-2026", "OpenAI best AI model?", 0.905, 0.912, 0.088, 0.095)
         opps = evaluate_opportunities([m_ai], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_TRI_CORE)
-        # passive_only 模式下在卖一价 0.912 的遗留挂单必须撤除改挂被动买一+1 (0.906)；满仓被动单 0.906 时静默
+        # passive_only 模式下在途 0 费挂单严禁循环撤挂；尚有补仓空间时仅追加第二笔 0.911 被动单，满仓时静默
         same_acts = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=90_000.0,
             positions={},
-            open_orders=[{"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "8000", "filled_qty": "0", "limit_price": "0.906"}],
+            open_orders=[{"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "8000", "filled_qty": "0", "limit_price": "0.911"}],
             markets=[m_ai],
             opportunities=opps,
             crypto_snaps={},
@@ -321,15 +337,15 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertFalse(any(a.kind == "CANCEL" for a in same_acts))
         self.assertEqual(len(same_acts), 1)
         self.assertEqual(same_acts[0].kind, "BUY_LIMIT")
-        self.assertEqual(same_acts[0].limit_price, "0.906")
+        self.assertEqual(same_acts[0].limit_price, "0.911")
 
         full_acts = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=90_000.0,
             positions={},
             open_orders=[
-                {"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "19700", "filled_qty": "0", "limit_price": "0.906"},
-                {"id": "o2", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "7900", "filled_qty": "0", "limit_price": "0.906"},
+                {"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "19700", "filled_qty": "0", "limit_price": "0.911"},
+                {"id": "o2", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "7900", "filled_qty": "0", "limit_price": "0.911"},
             ],
             markets=[m_ai],
             opportunities=opps,

@@ -324,24 +324,22 @@ def _build_opp_from_side(
 
 
 def _mm_target_bid_price(sb: SideBook) -> str | None:
-    """计算零费做市买单价：1-tick 点差挂买一；多 tick 点差挂买一+1 tick 抢占队首且保留点差空间，严格 < best_ask 保 0% 手续费。"""
+    """计算零费做市买单价：1-tick 挂买一；多 tick 盘口紧贴卖一下方或买一+1 tick，严格 < best_ask 保 0% 手续费。"""
     if sb.best_bid is None or sb.best_ask is None:
         return None
     tick_f = float(sb.price_increment)
     spread = sb.best_ask - sb.best_bid
-    # 1-tick 点差直接挂买一；>=3 ticks 宽点差挂买一+1 tick 抢队首且保留足够盈利点差
-    cap = (sb.best_bid + tick_f) if spread >= (3.0 * tick_f - 1e-9) else sb.best_bid
+    if spread >= (5.0 * tick_f - 1e-9):
+        cap = sb.best_bid + tick_f
+    elif spread >= (2.0 * tick_f - 1e-9):
+        cap = sb.best_ask - tick_f
+    else:
+        cap = sb.best_bid
     return passive_buy_price(sb.best_bid, sb.best_ask, sb.price_increment, max_price=cap)
 
 
 def _anchor_passive_buy_price(opp: Opportunity, passive_only: bool) -> str | None:
-    """计算核心锚点零费买单价：passive_only 模式下优先挂买一/买一+1 tick（杜绝吃宽点差产生瞬间估值回撤）。"""
-    tick_f = float(opp.price_increment)
-    spread = opp.best_ask - opp.best_bid
-    if passive_only:
-        cap = (opp.best_bid + tick_f) if spread >= (2.0 * tick_f - 1e-9) else opp.best_bid
-        cap = min(cap, opp.fair_prob - MIN_NET_EDGE_PASSIVE)
-        return passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=cap)
+    """计算核心锚点零费买单价：严格 < best_ask（0% Maker 手续费），紧贴盘口上方抢占首笔回踩成交。"""
     return passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=opp.fair_prob - MIN_NET_EDGE_PASSIVE)
 
 
@@ -456,9 +454,8 @@ def enforce_risk_caps_and_plan(
             need_replace_sell = False
             for so in open_sells:
                 so_lp = float(so.get("limit_price") or 0.0)
-                if so_lp <= sb.best_bid + 1e-9:
-                    need_replace_sell = True
-                elif abs(so_lp - sell_px_f) >= (tick_f - 1e-9) and (now_ts - reprice_ts_map.get(f"{sym}:sell", 0.0)) >= REPRICE_COOLDOWN_SEC:
+                # 仅在目标止盈价下移（如逆向降价离场）时改低卖单；买一上涨触及我方在途卖单时绝不撤单，让其 0 费成交落袋！
+                if (so_lp - sell_px_f) >= (tick_f - 1e-9) and (now_ts - reprice_ts_map.get(f"{sym}:sell", 0.0)) >= REPRICE_COOLDOWN_SEC:
                     need_replace_sell = True
 
             if need_replace_sell:
@@ -680,10 +677,8 @@ def enforce_risk_caps_and_plan(
             if regime != "DEPLOY" or target_mm_str is None:
                 should_cancel = True
                 cancel_reason = "mm_pause_regime"
-            elif lp >= (sb_mm.best_ask or 1.0) - 1e-9:
-                should_cancel = True
-                cancel_reason = "mm_would_cross"
-            elif abs(float(target_mm_str) - lp) >= (tick_mm - 1e-9) and (now_ts - reprice_ts_map.get(sym, 0.0)) >= REPRICE_COOLDOWN_SEC:
+            # 仅当盘口向上远离我方挂单时才追涨改价；盘口回踩我方已有 0 费挂单时绝不逃跑，直接等 0 费成交！
+            elif (float(target_mm_str) - lp) >= (tick_mm - 1e-9) and (now_ts - reprice_ts_map.get(sym, 0.0)) >= REPRICE_COOLDOWN_SEC:
                 should_cancel = True
                 cancel_reason = "mm_reprice_1tick"
         else:
@@ -696,9 +691,7 @@ def enforce_risk_caps_and_plan(
             if lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
                 should_cancel = True
                 cancel_reason = "above_fair_cap"
-            elif profile.passive_only and lp >= opp.best_ask - 1e-9:
-                should_cancel = True
-                cancel_reason = "would_cross_passive_only"
+            # 已挂出的 0 费 Maker 买单，当卖一向下回踩至 lp 时会以 0% 费自动成交，绝不撤单逃跑；仅向上追价
             elif (desired_px - lp) >= (reprice_step - 1e-9) and (now_ts - last_rp) >= REPRICE_COOLDOWN_SEC:
                 should_cancel = True
                 cancel_reason = "reprice_chase_bid"
@@ -902,7 +895,8 @@ def enforce_risk_caps_and_plan(
                 continue
             spread = sb_mm.best_ask - sb_mm.best_bid
             mid = 0.5 * (sb_mm.best_bid + sb_mm.best_ask)
-            if not (0.78 <= mid <= 0.965 and 0.004 <= spread <= 0.025):
+            min_sp = 0.001 if (float(sb_mm.price_increment) <= 0.001 and m_mm.volume_24h >= 100_000.0) else 0.004
+            if not (0.78 <= mid <= 0.965 and min_sp <= spread <= 0.025):
                 continue
             lp_mm = _mm_target_bid_price(sb_mm)
             if lp_mm is None:
