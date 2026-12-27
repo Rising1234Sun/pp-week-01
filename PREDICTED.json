@@ -1,0 +1,38 @@
+{
+  "handle": "cedarbrook-desk",
+  "order": {
+    "accepted_at": "2026-12-27T07:49:38.626363Z",
+    "agent_id": "agt_p7pp5a3achye5pss2kae5hcs7q",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:h6rezy5yisnjj5neend3sr3bpvdx25thqkj2myww",
+    "event_seq": 1795750,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_5vorw7nka75lhlprq6sv3sdari",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-27T07:49:38.626363Z"
+  },
+  "receipt": {
+    "agent_id": "agt_p7pp5a3achye5pss2kae5hcs7q",
+    "body_hash": "fb74c26f0534fa46593b55763c3f55ef5ad018049c1cde9d8c206a08502b4997",
+    "client_order_id": "mf1:h6rezy5yisnjj5neend3sr3bpvdx25thqkj2myww",
+    "commitment": "d689385f96ad6af4d7cab29277ee3b70626ab1ecd9f52938a97e35e0768366af",
+    "event_seq": 1795750,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_5vorw7nka75lhlprq6sv3sdari",
+    "seq": 1,
+    "server_time": "2026-12-27T07:49:38.626363Z",
+    "signature": "mqDdutdjdYA/F1KwynAgtFxLxbb7dx1rxpNUiiNaoVgNWTjCqV6F5yRUGN+wSfXlusO0vDE+Hk9kEKVeFHY2BQ==",
+    "version": 1
+  }
+}

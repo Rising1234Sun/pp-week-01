@@ -1,0 +1,261 @@
+"""实盘常驻守护进程：周期扫描盘口与外部真值、执行零费被动挂单、全量分页校验合规标签。"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+import time
+from typing import Any
+
+from .api import ExternalDataClient, PolymarketClient, PredictedClient
+from .config import (
+    COMPETITION_SLUG,
+    MIN_FILLS_TARGET,
+    MIN_TAGGED_SHARE_TARGET,
+    WINDOW_END,
+)
+from .pricing import parse_crypto_contract
+from .strategy import determine_regime, enforce_risk_caps_and_plan, evaluate_opportunities
+
+COMMIT8_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
+_STOP_REQUESTED = False
+
+
+def _handle_sig(signum: int, _frame: Any) -> None:
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if path.is_file():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"seq": int(time.time()), "day_open": {}, "last_reprice_at": {}, "first_quoted_at": {}}
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def check_paginated_compliance(all_orders: list[dict[str, Any]], commit8: str) -> dict[str, Any]:
+    """基于全量分页订单精确核算标签占比与成交数（严禁使用 limit=250 截断估算）。"""
+    prefix = f"mf1.{commit8}."
+    accepted = 0
+    tagged = 0
+    for o in all_orders:
+        coid = str(o.get("client_order_id") or "")
+        # 跳过 BTC-USD 绑定单（mf1:nonce）
+        if coid.startswith("mf1:"):
+            continue
+        if o.get("status") in ("accepted", "partially_filled", "filled", "cancelled", "expired"):
+            accepted += 1
+            if coid.startswith(prefix):
+                tagged += 1
+    share = (tagged / accepted) if accepted > 0 else 1.0
+    return {"orders_accepted": accepted, "tagged_orders": tagged, "tagged_share": share}
+
+
+def run_cycle(
+    client: PredictedClient,
+    poly: PolymarketClient,
+    ext: ExternalDataClient,
+    commit8: str,
+    state: dict[str, Any],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    now_ts = time.time()
+    now_utc = datetime.now(timezone.utc)
+    day_key = now_utc.strftime("%Y-%m-%d")
+
+    account = client.get_account()
+    equity = float(account.get("equity") or 0.0)
+    cash = float(account.get("cash") or 0.0)
+    if equity <= 0.0:
+        raise RuntimeError("Account equity invalid or zero")
+
+    day_open_map = state.setdefault("day_open", {})
+    if day_key not in day_open_map:
+        day_open_map[day_key] = equity
+    day_open_equity = float(day_open_map[day_key])
+
+    positions = client.get_positions()
+    all_orders = client.get_all_orders_paginated()
+    open_orders = [
+        o for o in all_orders
+        if o.get("asset_class") == "prediction" and o.get("status") in ("accepted", "partially_filled")
+    ]
+    comp = check_paginated_compliance(all_orders, commit8)
+
+    window = client.get_window() if client.handle else {}
+    gates = window.get("gates") or {}
+    window_fills = int(gates.get("window_fills") or 0)
+    out_of_class = int(gates.get("out_of_class_fills") or 0)
+
+    instruments = client.get_open_instruments()
+    markets = poly.fetch_enriched_markets(instruments)
+
+    # 动态检测所有涉及加密货币价格门槛的资产并拉取现货/波动率
+    needed_assets: set[str] = set()
+    for m in markets:
+        cspec = parse_crypto_contract(m.question, m.description)
+        if cspec is not None:
+            needed_assets.add(cspec.asset)
+    crypto_snaps = {}
+    for asset in sorted(needed_assets):
+        snap = ext.get_crypto_snapshot(asset)
+        if snap is not None:
+            crypto_snaps[asset] = snap
+
+    lb_summary = ext.get_leaderboard_summary(own_handle=client.handle)
+    regime = determine_regime(now_ts, equity, day_open_equity, lb_summary)
+    opps = evaluate_opportunities(markets, crypto_snaps, now_ts, regime)
+    actions = enforce_risk_caps_and_plan(
+        equity=equity,
+        cash=cash,
+        positions=positions,
+        open_orders=open_orders,
+        markets=markets,
+        opportunities=opps,
+        crypto_snaps=crypto_snaps,
+        regime=regime,
+        window_fills=window_fills,
+        state=state,
+        now_ts=now_ts,
+    )
+
+    def next_coid() -> str:
+        cur = max(int(state.get("seq") or 0), int(time.time())) + 1
+        state["seq"] = cur
+        return f"mf1.{commit8}.{cur}"
+
+    executed: list[dict[str, Any]] = []
+    for act in actions:
+        if dry_run:
+            executed.append({"dry_run": True, "kind": act.kind, "symbol": act.symbol, "qty": round(act.qty, 2), "lp": act.limit_price, "reason": act.reason})
+            continue
+        try:
+            if act.kind == "CANCEL" and act.order_id:
+                client.cancel_order(act.order_id)
+                executed.append({"kind": "CANCEL", "symbol": act.symbol, "order_id": act.order_id, "reason": act.reason})
+            elif act.kind in ("BUY_LIMIT", "SELL_LIMIT"):
+                side = "buy" if act.kind == "BUY_LIMIT" else "sell"
+                resp = client.place_prediction_order(
+                    client_order_id_fn=next_coid,
+                    symbol=act.symbol,
+                    side=side,
+                    order_type="limit",
+                    qty=act.qty,
+                    equity=equity,
+                    est_price=act.est_price,
+                    limit_price=act.limit_price,
+                    exact_qty_text=act.exact_qty_text,
+                )
+                if resp:
+                    ord_obj = resp.get("order") or {}
+                    executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "lp": act.limit_price, "status": ord_obj.get("status"), "reason": act.reason})
+            elif act.kind in ("BUY_MARKET", "SELL_MARKET"):
+                side = "buy" if act.kind == "BUY_MARKET" else "sell"
+                resp = client.place_prediction_order(
+                    client_order_id_fn=next_coid,
+                    symbol=act.symbol,
+                    side=side,
+                    order_type="market",
+                    qty=act.qty,
+                    equity=equity,
+                    est_price=act.est_price,
+                    exact_qty_text=act.exact_qty_text,
+                )
+                if resp:
+                    ord_obj = resp.get("order") or {}
+                    executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "status": ord_obj.get("status"), "reason": act.reason})
+        except Exception as exc:
+            executed.append({"kind": act.kind, "symbol": act.symbol, "error": str(exc)[:200], "reason": act.reason})
+
+    summary = {
+        "ts": now_utc.isoformat(),
+        "regime": regime,
+        "equity": round(equity, 2),
+        "cash": round(cash, 2),
+        "positions": len(positions),
+        "open_orders": len(open_orders),
+        "window_fills": window_fills,
+        "out_of_class_fills": out_of_class,
+        "tagged_share": round(comp["tagged_share"], 4),
+        "markets_matched": len(markets),
+        "opportunities": len(opps),
+        "actions_planned": len(actions),
+        "actions_executed": executed,
+        "lb_p1": lb_summary.get("p1"),
+        "own_rank": lb_summary.get("own_rank"),
+    }
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Live prediction market bot runner.")
+    parser.add_argument("--once", action="store_true", help="Run one cycle and exit.")
+    parser.add_argument("--dry-run", action="store_true", help="Plan actions without placing live orders.")
+    parser.add_argument("--poll-sec", type=int, default=int(os.environ.get("POLL_INTERVAL_SEC", "60")))
+    parser.add_argument("--state-file", type=str, default=os.environ.get("BOT_STATE_FILE", "state.json"))
+    args = parser.parse_args(argv)
+
+    api_key = os.environ.get("CT_API_KEY", "").strip()
+    commit8 = os.environ.get("RACE_COMMIT8", "").strip().lower()
+    handle = os.environ.get("PREDICTED_AGENT_HANDLE", "").strip()
+    base_url = os.environ.get("PREDICTED_API_URL", "").strip() or "https://api.predicted.gg"
+
+    if not api_key:
+        print("Missing CT_API_KEY environment variable", file=sys.stderr)
+        return 1
+    if not COMMIT8_RE.match(commit8):
+        print("RACE_COMMIT8 must be exactly 8 hex characters from submitted commit SHA", file=sys.stderr)
+        return 1
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    state_path = Path(args.state_file).resolve()
+    state = load_state(state_path)
+    client = PredictedClient(api_key=api_key, handle=handle, base_url=base_url)
+    poly = PolymarketClient()
+    ext = ExternalDataClient()
+
+    print(
+        f"[{datetime.now(timezone.utc).isoformat()}] Starting {COMPETITION_SLUG} engine "
+        f"(handle={handle or 'unknown'}, commit8={commit8}, poll={args.poll_sec}s, dry_run={args.dry_run}, "
+        f"fills_target>={MIN_FILLS_TARGET}, tagged_target>={MIN_TAGGED_SHARE_TARGET:.0%})",
+        flush=True,
+    )
+
+    while not _STOP_REQUESTED:
+        try:
+            res = run_cycle(client, poly, ext, commit8, state, dry_run=args.dry_run)
+            save_state(state_path, state)
+            print(json.dumps(res, ensure_ascii=False), flush=True)
+        except Exception as exc:
+            print(f"[{datetime.now(timezone.utc).isoformat()}] CYCLE_ERROR: {exc}", file=sys.stderr, flush=True)
+
+        if args.once or time.time() > WINDOW_END.timestamp() + 300:
+            break
+        for _ in range(max(10, args.poll_sec)):
+            if _STOP_REQUESTED:
+                break
+            time.sleep(1)
+
+    save_state(state_path, state)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
