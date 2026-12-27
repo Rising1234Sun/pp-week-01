@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from .api import BinaryMarket, CryptoVolSnapshot, Position, SideBook
+from .api import BinaryMarket, CryptoVolSnapshot, Position, SideBook, max_safe_usd_for_vwap_slip
 from .config import (
     ALPHA_CROSS_MAX_SPREAD,
     ALPHA_CROSS_MIN_NET_EDGE,
@@ -205,12 +205,13 @@ def evaluate_opportunities(
                 continue
 
         # 1. 策略 A1：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价
-        # 仅当收益率具备显著冲前三意义（净边际 >= 1.2% 或年化 >= 120%）才占用核心资金，杜绝 0.994 低效死钱
+        # 高 edge 中期错价走高优 quant_crypto；极高确定性深盘口障碍（fair>=0.995 如 BTC $35k NO）走低优安全债填仓
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
             p_yes = fair_yes_prob_crypto(cspec, snap.spot, t_years, snap.realized_vol_30d, snap.implied_vol_atm)
             for side, sb, fair_p in (("YES", m.yes, p_yes), ("NO", m.no, 1.0 - p_yes)):
+                is_ultra_safe = fair_p >= 0.995 and profile.allow_crypto_bond_filler
                 opp = _build_opp_from_side(
                     m=m,
                     theme=theme,
@@ -218,13 +219,13 @@ def evaluate_opportunities(
                     sb=sb,
                     fair_prob=fair_p,
                     days_left=days_left,
-                    base_cap=min(0.20, profile.max_single_event_frac),
+                    base_cap=min(0.18 if is_ultra_safe else 0.20, profile.max_single_event_frac),
                     max_event_cap=profile.max_single_event_frac,
-                    priority=2 if fair_p >= 0.94 else 6,
-                    risk_tier="quant_crypto",
+                    priority=9 if is_ultra_safe else (2 if fair_p >= 0.94 else 6),
+                    risk_tier="bond" if is_ultra_safe else "quant_crypto",
                     source=f"bs_{cspec.payoff_type}_{cspec.asset}_S{snap.spot:.0f}_K{cspec.strike:.0f}",
-                    min_edge=0.012,
-                    min_ann_yield=1.20,
+                    min_edge=0.003 if is_ultra_safe else 0.012,
+                    min_ann_yield=0.35 if is_ultra_safe else 1.20,
                 )
                 if opp is not None:
                     opps.append(opp)
@@ -372,6 +373,13 @@ def _mm_target_bid_price(sb: SideBook) -> str | None:
 def _anchor_passive_buy_price(opp: Opportunity, passive_only: bool) -> str | None:
     """计算核心锚点零费买单价：严格 < best_ask（0% Maker 手续费），紧贴盘口上方抢占首笔回踩成交。"""
     return passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=opp.fair_prob - MIN_NET_EDGE_PASSIVE)
+
+
+def _vwap_depth_cap_usd(sb: SideBook | None, max_slip_frac: float, safety_factor: float = 0.85) -> float | None:
+    """若已获取实时 CLOB 买盘深度，返回维持清算 VWAP 滑点 <= max_slip_frac 的最大安全仓位(USD)。"""
+    if sb is None or not sb.bids:
+        return None
+    return max_safe_usd_for_vwap_slip(sb.bids, max_slip_frac, safety_factor=safety_factor)
 
 
 def enforce_risk_caps_and_plan(
@@ -727,9 +735,14 @@ def enforce_risk_caps_and_plan(
             m_mm, sb_mm = mm_symbols[sym]
             tick_mm = float(sb_mm.price_increment)
             target_mm_str = _mm_target_bid_price(sb_mm)
+            mm_vcap = _vwap_depth_cap_usd(sb_mm, profile.max_vwap_slip_bond, safety_factor=0.80)
+            held_mm_usd = positions[sym].cost_basis if sym in positions else 0.0
             if regime != "DEPLOY" or target_mm_str is None:
                 should_cancel = True
                 cancel_reason = "mm_pause_regime"
+            elif mm_vcap is not None and (held_mm_usd + rem_qty * lp) > max(mm_vcap * 1.15, MIN_ORDER_NOTIONAL_USD):
+                should_cancel = True
+                cancel_reason = "vwap_depth_thinned"
             # 仅当盘口向上远离我方挂单时才追涨改价；盘口回踩我方已有 0 费挂单时绝不逃跑，直接等 0 费成交！
             elif (float(target_mm_str) - lp) >= (tick_mm - 1e-9) and (now_ts - reprice_ts_map.get(sym, 0.0)) >= REPRICE_COOLDOWN_SEC:
                 should_cancel = True
@@ -741,9 +754,16 @@ def enforce_risk_caps_and_plan(
             desired_px = float(desired_str) if desired_str else opp.passive_price
             reprice_step = tick if tick >= 0.01 else (2.0 * tick)
             last_rp = reprice_ts_map.get(sym, 0.0)
+            opp_sb = market_by_sym[sym][1] if sym in market_by_sym else None
+            opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
+            opp_vcap = _vwap_depth_cap_usd(opp_sb, opp_slip)
+            held_opp_usd = positions[sym].cost_basis if sym in positions else 0.0
             if lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
                 should_cancel = True
                 cancel_reason = "above_fair_cap"
+            elif opp_vcap is not None and (held_opp_usd + rem_qty * lp) > max(opp_vcap * 1.15, MIN_ORDER_NOTIONAL_USD):
+                should_cancel = True
+                cancel_reason = "vwap_depth_thinned"
             # 已挂出的 0 费 Maker 买单，当卖一向下回踩至 lp 时会以 0% 费自动成交，绝不撤单逃跑；仅向上追价
             elif (desired_px - lp) >= (reprice_step - 1e-9) and (now_ts - last_rp) >= REPRICE_COOLDOWN_SEC:
                 should_cancel = True
@@ -774,11 +794,15 @@ def enforce_risk_caps_and_plan(
     max_deploy_usd = equity * (DEFEND_DEPLOY_FRAC if regime == "DEFEND_LEAD" else profile.max_total_deploy_frac)
     avail_cash = max(0.0, min(cash - equity * 0.02, max_deploy_usd - total_deployed))
 
-    # 4b. 客观预言机/定量套利优先级抢占：若高优先级 quant_oracle/quant_crypto 缺资金，先撤回尚未成交的闲置 MM 买单让路
+    # 4b. 客观预言机/定量套利优先级抢占：若高优先级 quant_oracle/quant_crypto 缺资金，先撤回尚未成交的闲置 MM 买单让路（受 VWAP 深度硬盾约束）
     oracle_shortfall = 0.0
     for opp in opportunities:
         if opp.risk_tier in ("quant_oracle", "quant_crypto"):
             cap_usd = equity * min(opp.target_frac, profile.max_single_event_frac)
+            opp_sb = market_by_sym[opp.symbol][1] if opp.symbol in market_by_sym else None
+            opp_vcap = _vwap_depth_cap_usd(opp_sb, profile.max_vwap_slip_alpha)
+            if opp_vcap is not None:
+                cap_usd = min(cap_usd, opp_vcap)
             room = min(cap_usd - event_exposure.get(opp.slug, 0.0), equity * profile.max_cluster_frac - cluster_exposure.get(opp.theme, 0.0))
             if room > MIN_ORDER_NOTIONAL_USD:
                 oracle_shortfall += room
@@ -839,6 +863,11 @@ def enforce_risk_caps_and_plan(
 
         existing_open = open_buy_orders_by_sym.get(opp.symbol, [])
         single_event_cap_usd = equity * min(opp.target_frac, profile.max_single_event_frac)
+        opp_sb = market_by_sym[opp.symbol][1] if opp.symbol in market_by_sym else None
+        opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
+        opp_vcap = _vwap_depth_cap_usd(opp_sb, opp_slip)
+        if opp_vcap is not None:
+            single_event_cap_usd = min(single_event_cap_usd, opp_vcap)
         cluster_cap_usd = equity * profile.max_cluster_frac
         event_room = single_event_cap_usd - event_exposure.get(opp.slug, 0.0)
         cluster_room = cluster_cap_usd - cluster_exposure.get(opp.theme, 0.0)
@@ -956,8 +985,15 @@ def enforce_risk_caps_and_plan(
         mm_cap_usd = equity * profile.mm_budget_frac
         per_mm_cap = equity * profile.mm_per_symbol_frac
         cluster_mm_cap = equity * profile.mm_cluster_cap_frac
-        # 按 24h 成交量降序优先分配做市预算给换手最快的标的
-        ordered_mm = sorted(mm_symbols.items(), key=lambda kv: -kv[1][0].volume_24h)
+        # 优先分配给 0.001 高频多档深盘口（零费成交率远高于 0.01 单档僵持盘口），再按 24h 成交量降序
+        def _mm_sort_key(kv: tuple[str, tuple[BinaryMarket, SideBook]]) -> tuple[int, float]:
+            m_i, sb_i = kv[1]
+            tick_i = float(sb_i.price_increment)
+            sp_i = (sb_i.best_ask - sb_i.best_bid) if (sb_i.best_bid is not None and sb_i.best_ask is not None) else 0.0
+            is_fast_multi_tick = 0 if (tick_i <= 0.001 and sp_i >= 2.0 * tick_i - 1e-9) else 1
+            return (is_fast_multi_tick, -m_i.volume_24h)
+
+        ordered_mm = sorted(mm_symbols.items(), key=_mm_sort_key)
         for sym, (m_mm, sb_mm) in ordered_mm:
             if kept_open_count >= MAX_OPEN_ORDERS:
                 break
@@ -977,14 +1013,16 @@ def enforce_risk_caps_and_plan(
                 continue
             spread = sb_mm.best_ask - sb_mm.best_bid
             mid = 0.5 * (sb_mm.best_bid + sb_mm.best_ask)
-            min_sp = 0.001 if (float(sb_mm.price_increment) <= 0.001 and m_mm.volume_24h >= 100_000.0) else 0.004
-            if not (0.78 <= mid <= 0.965 and min_sp <= spread <= 0.025):
+            min_sp = 0.001 if (float(sb_mm.price_increment) <= 0.001 and m_mm.volume_24h >= 50_000.0) else 0.004
+            if not (0.75 <= mid <= 0.965 and min_sp <= spread <= 0.025):
                 continue
             lp_mm = _mm_target_bid_price(sb_mm)
             if lp_mm is None:
                 continue
             th_mm = classify_theme(m_mm.slug, m_mm.question, m_mm.event_slug)
-            sym_room = per_mm_cap - held_mv
+            mm_vcap = _vwap_depth_cap_usd(sb_mm, profile.max_vwap_slip_bond, safety_factor=0.80)
+            eff_per_mm_cap = min(per_mm_cap, mm_vcap) if mm_vcap is not None else per_mm_cap
+            sym_room = eff_per_mm_cap - held_mv
             th_room = cluster_mm_cap - mm_cluster_exposure.get(th_mm, 0.0)
             mm_alloc = min(sym_room, th_room, mm_cap_usd - mm_exposure, avail_cash, equity * MAX_SINGLE_ORDER_FRAC)
             if mm_alloc < MIN_ORDER_NOTIONAL_USD:

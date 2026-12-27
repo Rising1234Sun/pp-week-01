@@ -303,6 +303,41 @@ class SideBook:
     ask_size: float
     bid_depth_1c: float
     ask_depth_1c: float
+    bids: tuple[tuple[float, float], ...] = ()
+    asks: tuple[tuple[float, float], ...] = ()
+
+
+def max_safe_usd_for_vwap_slip(
+    bids: tuple[tuple[float, float], ...],
+    max_slip_frac: float,
+    safety_factor: float = 0.85,
+) -> float:
+    """精确复刻 predicted.gg CLOB 买盘清算 VWAP 估值公式，反算维持滑点 <= max_slip_frac 的最大安全仓位(USD)。"""
+    if not bids or max_slip_frac <= 0.0:
+        return 0.0
+    best_bid = bids[0][0]
+    if best_bid <= 0.0:
+        return 0.0
+    min_vwap = best_bid * (1.0 - max_slip_frac)
+    cum_qty = 0.0
+    cum_val = 0.0
+    for px, sz in bids:
+        if px <= 0.0 or sz <= 0.0:
+            continue
+        new_qty = cum_qty + sz
+        new_val = cum_val + px * sz
+        if new_val / new_qty >= min_vwap - 1e-12:
+            cum_qty = new_qty
+            cum_val = new_val
+        else:
+            if min_vwap > px:
+                extra = (cum_val - min_vwap * cum_qty) / (min_vwap - px)
+                if extra > 0.0:
+                    take = min(sz, extra)
+                    cum_qty += take
+                    cum_val += px * take
+            break
+    return max(0.0, cum_val * safety_factor)
 
 
 @dataclass
@@ -361,6 +396,8 @@ class PolymarketClient:
                 ask_size=float(bk.get("ask_size") or 0.0),
                 bid_depth_1c=float(bk.get("bid_depth_1c") or 0.0),
                 ask_depth_1c=float(bk.get("ask_depth_1c") or 0.0),
+                bids=tuple(bk.get("bids") or ()),
+                asks=tuple(bk.get("asks") or ()),
             )
             entry = by_slug.setdefault(slug, {"meta": meta, "sides": {}})
             entry["sides"][side] = sb
@@ -460,6 +497,8 @@ class PolymarketClient:
                     "ask_size": asks[0][1] if asks else 0.0,
                     "bid_depth_1c": sum(sz * p for p, sz in bids if best_bid is not None and p >= best_bid - 0.01),
                     "ask_depth_1c": sum(sz * p for p, sz in asks if best_ask is not None and p <= best_ask + 0.01),
+                    "bids": tuple(bids[:30]),
+                    "asks": tuple(asks[:30]),
                 }
         return books
 

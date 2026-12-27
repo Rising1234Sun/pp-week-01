@@ -59,25 +59,27 @@ LEGACY_CUBA_PASSIVE_WAIT_SEC = 900  # A号清古巴旧仓：先零费挂卖 15 �
 LEGACY_BOND_PASSIVE_WAIT_SEC = 900  # A号清 0.990+ 死债：先零费挂卖 15 分钟，未成且亏<=2跳直接解锁现金
 UTC_SPLIT_GUARD_MIN = 15          # UTC 00:00 切段前 15 分钟若当日大赚 >= +2% 暂缓新开仓
 
-# 零费被动双边做市（Spread Harvester）精选高流动低方差白名单（含 0.001 高频换手标与 0.01 宽点差标）
-# 注：含 CUBA 主题标会在零古巴轨道(Desk A)自动被 excluded_themes 过滤
+# 零费被动双边做市（Spread Harvester）精选深盘口低方差白名单（已剔除薄盘口 VWAP 陷阱）
+# 注：含 CUBA 主题标会在零古巴轨道自动被 excluded_themes 过滤；全部标的受 CLOB VWAP 深度硬上限约束
 MM_WHITELIST: dict[str, str] = {
     "will-the-us-invade-cuba-in-2026": "NO",
     "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": "NO",
     "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506": "YES",
     "will-there-be-no-change-in-fed-interest-rates-after-the-january-2027-meeting-20260729233815505": "NO",
-    "will-satoshi-move-any-bitcoin-by-june-30-2027": "NO",
+    "will-franois-hollande-win-the-2027-french-presidential-election": "NO",
     "will-jean-luc-mlenchon-win-the-2027-french-presidential-election": "NO",
-    "israel-x-iran-ceasefire-continues-through-january-31-2027": "YES",
+    "will-jon-ossoff-win-the-2028-us-presidential-election": "NO",
+    "will-satoshi-move-any-bitcoin-by-june-30-2027": "NO",
 }
 
-# 经核查存在结算规则争议、主观裁决或高方差赌博风险的硬排除清单
+# 经核查存在结算规则争议、主观裁决、高方差赌博或极薄盘口风险的硬排除清单
 TOXIC_SLUGS: frozenset[str] = frozenset({
     "will-ai-chip-export-licensing-become-law-this-year",
     "will-export-control-chip-security-become-law-this-year",
     "will-4-jensen-huang-affairs-be-reported-by-december-31",
     "houthis-capture-taiz-city-by-december-31",
     "will-nicols-maduro-be-the-leader-of-venezuela-end-of-2026",
+    "will-sheikh-hasina-return-to-bangladesh-by-december-31",
 })
 
 
@@ -103,6 +105,9 @@ class StrategyProfile:
     passive_only: bool = True
     mm_per_symbol_frac: float = 0.08
     mm_cluster_cap_frac: float = 0.14
+    max_vwap_slip_alpha: float = 0.010
+    max_vwap_slip_bond: float = 0.005
+    allow_crypto_bond_filler: bool = False
 
 
 # 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI/伊朗主线 + 22% 零费做市激活闲置现金 + Wave-2
@@ -170,10 +175,66 @@ PROFILE_ALPHA_QUANT_MM = StrategyProfile(
     },
 )
 
+# 轨道 D（V6 深盘口 VWAP 免疫旗舰号 mapleline-desk）：
+# 专为 predicted.gg 买盘清算 VWAP 估值与 γ=10 打造：硬锁单标 VWAP 滑点 <=1.0%(核心)/<=0.5%(债与MM)，杜绝任何薄盘口首日浮亏悬崖！
+PROFILE_ALPHA_VWAP_CORE = StrategyProfile(
+    name="alpha_vwap_core",
+    max_single_event_frac=0.25,
+    max_cluster_frac=0.58,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset(),
+    mm_budget_frac=0.24,
+    recycle_legacy=False,
+    passive_only=True,
+    mm_per_symbol_frac=0.08,
+    mm_cluster_cap_frac=0.14,
+    max_vwap_slip_alpha=0.010,
+    max_vwap_slip_bond=0.005,
+    allow_crypto_bond_filler=False,
+    anchors={
+        "us-strike-on-cuba-by-december-31": AnchorSpec("NO", 0.935, 0.25, 2, "alpha"),
+        "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.968, 0.25, 3, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.18, 4, "alpha"),
+        "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.968, 0.08, 5, "alpha"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.14, 6, "alpha"),
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.14, 6, "alpha"),
+        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.12, 7, "alpha"),
+    },
+)
+
+# 轨道 E（V6 零古巴 VWAP 免疫对冲号 spruceline-desk）：
+# 0% 古巴敞口 + 全盘 CLOB VWAP 深度硬盾（若美军打击古巴击穿前8名全仓古巴盘，零回撤直取全球 #1！）
+PROFILE_ALPHA_VWAP_NO_CUBA = StrategyProfile(
+    name="alpha_vwap_no_cuba",
+    max_single_event_frac=0.24,
+    max_cluster_frac=0.32,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset({"CUBA"}),
+    mm_budget_frac=0.28,
+    recycle_legacy=False,
+    passive_only=True,
+    mm_per_symbol_frac=0.08,
+    mm_cluster_cap_frac=0.14,
+    max_vwap_slip_alpha=0.010,
+    max_vwap_slip_bond=0.005,
+    allow_crypto_bond_filler=True,
+    anchors={
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.20, 2, "alpha"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.18, 3, "alpha"),
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.18, 3, "alpha"),
+        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.15, 4, "alpha"),
+        "putin-out-before-2027-346": AnchorSpec("NO", 0.9985, 0.15, 10, "bond"),
+        "will-the-us-invade-iran-before-2027": AnchorSpec("NO", 0.9985, 0.15, 11, "bond"),
+        "jensen-huang-announced-resignation-or-removal-again-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.12, 12, "bond"),
+    },
+)
+
 PROFILES: dict[str, StrategyProfile] = {
     "alpha_no_cuba": PROFILE_ALPHA_NO_CUBA,
     "alpha_tri_core": PROFILE_ALPHA_TRI_CORE,
     "alpha_quant_mm": PROFILE_ALPHA_QUANT_MM,
+    "alpha_vwap_core": PROFILE_ALPHA_VWAP_CORE,
+    "alpha_vwap_no_cuba": PROFILE_ALPHA_VWAP_NO_CUBA,
 }
 
 # 向后兼容默认锚点引用
@@ -206,7 +267,7 @@ def classify_theme(slug: str, question: str = "", event_slug: str = "") -> str:
         return "CRYPTO_SOL"
     if any(k in text for k in ("ukraine", "russia", "putin")):
         return "RUSSIA_UKRAINE"
-    if any(k in text for k in ("hegseth", "trump-out", "presidential-nominee", "president-before")):
+    if any(k in text for k in ("hegseth", "trump-out", "presidential-nominee", "president-before", "ossoff", "newsom", "buttigieg", "us-presidential")):
         return "US_POLITICS"
     if any(k in text for k in ("clarity-act", "chip-security", "export-licensing", "become-law")):
         return "US_LEGISLATION"
@@ -220,7 +281,7 @@ def classify_theme(slug: str, question: str = "", event_slug: str = "") -> str:
         return "YEMEN"
     if any(k in text for k in ("fed-decision", "fed interest rates", "fomc")):
         return "FED_RATES"
-    if any(k in text for k in ("french-presidential", "france")):
+    if any(k in text for k in ("french-presidential", "france", "hollande", "mlenchon", "lecornu", "villepin")):
         return "FRANCE_ELECTION"
     if any(k in text for k in ("launch-a-token", "airdrop", "variational")):
         return "CRYPTO_TOKEN"

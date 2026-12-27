@@ -9,12 +9,14 @@ import subprocess
 import tempfile
 import unittest
 
-from bot.api import BinaryMarket, CryptoVolSnapshot, Position, PredictedClient, SideBook
+from bot.api import BinaryMarket, CryptoVolSnapshot, Position, PredictedClient, SideBook, max_safe_usd_for_vwap_slip
 from bot.config import (
     MAX_SINGLE_ORDER_FRAC,
     PROFILE_ALPHA_NO_CUBA,
     PROFILE_ALPHA_QUANT_MM,
     PROFILE_ALPHA_TRI_CORE,
+    PROFILE_ALPHA_VWAP_CORE,
+    PROFILE_ALPHA_VWAP_NO_CUBA,
     TOXIC_SLUGS,
     classify_theme,
 )
@@ -44,6 +46,8 @@ def make_market(
     one_day_change: float | None = 0.01,
     tick: str = "0.001",
     desc: str = "",
+    yes_bids: tuple[tuple[float, float], ...] = (),
+    no_bids: tuple[tuple[float, float], ...] = (),
 ) -> BinaryMarket:
     end_ts = datetime.fromisoformat(end_iso.replace("Z", "+00:00")).timestamp()
     return BinaryMarket(
@@ -56,8 +60,8 @@ def make_market(
         volume_24h=vol_24h,
         liquidity=50_000.0,
         one_day_change=one_day_change,
-        yes=SideBook(f"{slug.upper()}_YES.POLYMARKET", f"tok_y_{slug}", tick, 5.0, y_bid, 5000.0, y_ask, 5000.0, 10000.0, 10000.0),
-        no=SideBook(f"{slug.upper()}_NO.POLYMARKET", f"tok_n_{slug}", tick, 5.0, n_bid, 5000.0, n_ask, 5000.0, 10000.0, 10000.0),
+        yes=SideBook(f"{slug.upper()}_YES.POLYMARKET", f"tok_y_{slug}", tick, 5.0, y_bid, 5000.0, y_ask, 5000.0, 10000.0, 10000.0, bids=yes_bids),
+        no=SideBook(f"{slug.upper()}_NO.POLYMARKET", f"tok_n_{slug}", tick, 5.0, n_bid, 5000.0, n_ask, 5000.0, 10000.0, 10000.0, bids=no_bids),
     )
 
 
@@ -407,6 +411,82 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         )
         self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "mm_idle" and a.reason == "mm_yield_to_oracle" for a in acts))
         self.assertTrue(any(a.kind == "BUY_LIMIT" and a.symbol == m_h200.no.symbol and a.qty * float(a.limit_price) >= 15_000.0 for a in acts))
+
+    def test_vwap_depth_shield_caps_thin_books_and_allows_deep_books(self) -> None:
+        """硬断言：V6 CLOB VWAP 深度硬盾严格限制薄盘口规模（杜绝 -7%/-22% 估值悬崖），同时放行深盘口并拦截薄盘变薄旧单。"""
+        # 1. 薄盘口（买一仅 $900，下一档直接跌 10%）：1.0% 滑点安全上限必须 < $1,100
+        thin_bids = ((0.90, 1000.0), (0.80, 10000.0))
+        thin_cap = max_safe_usd_for_vwap_slip(thin_bids, 0.010, safety_factor=0.85)
+        self.assertGreater(thin_cap, 750.0)
+        self.assertLess(thin_cap, 1000.0)
+
+        # 2. 深盘口（如 US Invade Cuba，$50k 在 0.3% 内）：放行全额单笔上限
+        deep_bids = ((0.938, 1000.0), (0.936, 40000.0), (0.932, 20000.0))
+        deep_cap = max_safe_usd_for_vwap_slip(deep_bids, 0.010, safety_factor=0.85)
+        self.assertGreater(deep_cap, 45_000.0)
+
+        # 3. 策略集成测试：薄盘 US_X_IRAN 严禁超过薄盘 VWAP 上限，深盘 US_INVADE_CUBA 正常部署至单笔上限 18%
+        m_thin_iran = make_market(
+            "us-x-iran-effective-ceasefire-continues-through-december-31-20261130",
+            "US x Iran ceasefire Dec 31?",
+            0.89, 0.90, 0.10, 0.11, tick="0.01",
+            yes_bids=((0.89, 1200.0), (0.75, 20000.0)),
+        )
+        m_deep_cuba = make_market(
+            "will-the-us-invade-cuba-in-2026",
+            "Will the U.S. invade Cuba in 2026?",
+            0.057, 0.062, 0.938, 0.943, tick="0.001", vol_24h=570_000.0,
+            no_bids=deep_bids,
+        )
+        m_hasina = make_market(
+            "will-sheikh-hasina-return-to-bangladesh-by-december-31",
+            "Will Sheikh Hasina return to Bangladesh by Dec 31?",
+            0.29, 0.31, 0.69, 0.71, tick="0.01",
+            no_bids=((0.68, 40.0), (0.65, 200.0)),
+        )
+        opps_d = evaluate_opportunities([m_thin_iran, m_deep_cuba, m_hasina], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_VWAP_CORE)
+        self.assertTrue(all(o.slug != m_hasina.slug for o in opps_d))
+        acts_d = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=100_000.0,
+            positions={},
+            open_orders=[],
+            markets=[m_thin_iran, m_deep_cuba, m_hasina],
+            opportunities=opps_d,
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={},
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_VWAP_CORE,
+        )
+        iran_buys = [a for a in acts_d if a.symbol == m_thin_iran.yes.symbol and a.kind == "BUY_LIMIT"]
+        cuba_buys = [a for a in acts_d if a.symbol == m_deep_cuba.no.symbol and a.kind == "BUY_LIMIT"]
+        self.assertEqual(len(iran_buys), 1)
+        self.assertLess(iran_buys[0].qty * float(iran_buys[0].limit_price), 1200.0)
+        self.assertEqual(len(cuba_buys), 1)
+        self.assertGreater(cuba_buys[0].qty * float(cuba_buys[0].limit_price), 17_000.0)
+
+        # 4. 盘口变薄时在途超额买单必须自动撤销 (vwap_depth_thinned)
+        acts_thin_cancel = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=90_000.0,
+            positions={},
+            open_orders=[{"id": "big_thin", "symbol": m_thin_iran.yes.symbol, "side": "buy", "qty": "10000", "filled_qty": "0", "limit_price": "0.89"}],
+            markets=[m_thin_iran],
+            opportunities=opps_d,
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={},
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_VWAP_CORE,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "big_thin" and a.reason == "vwap_depth_thinned" for a in acts_thin_cancel))
+
+        # 5. 轨道 E (alpha_vwap_no_cuba) 严格零古巴敞口
+        opps_e = evaluate_opportunities([m_thin_iran, m_deep_cuba], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_VWAP_NO_CUBA)
+        self.assertTrue(all(o.theme != "CUBA" for o in opps_e))
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
