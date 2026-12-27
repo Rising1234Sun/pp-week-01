@@ -476,7 +476,32 @@ class ExternalDataClient:
 
     def __init__(self) -> None:
         self._crypto_cache: dict[str, tuple[float, CryptoVolSnapshot]] = {}
+        self._ornn_cache: dict[str, tuple[float, list[tuple[str, float]]]] = {}
         self._lb_cache: tuple[float, dict[str, Any]] | None = None
+
+    def get_ornn_gpu_history(self, gpu: str) -> list[tuple[str, float]]:
+        """拉取 Ornn 官方公开日度结算指数历史（OCPI-H200/B200/H100，缓存 10 分钟）。"""
+        key = gpu.upper()
+        now = time.time()
+        cached = self._ornn_cache.get(key)
+        if cached and (now - cached[0]) < 600.0:
+            return cached[1]
+        try:
+            doc = http_json(f"https://data.ornn.com/api/public-index/gpu/{quote(key, safe='')}/index-history", timeout=15, retries=1)
+            rows = doc if isinstance(doc, list) else (doc.get("data") or doc.get("history") or doc.get("items") or [])
+            by_day: dict[str, float] = {}
+            for r in rows:
+                ts = str(r.get("date") or r.get("timestamp") or "")[:10]
+                raw_v = r.get("index_value") if r.get("index_value") is not None else r.get("value")
+                if len(ts) == 10 and raw_v is not None:
+                    by_day[ts] = float(raw_v)
+            out = sorted(by_day.items())
+            if out:
+                self._ornn_cache[key] = (now, out)
+                return out
+        except Exception:
+            pass
+        return cached[1] if cached else []
 
     def get_crypto_snapshot(self, asset: str) -> CryptoVolSnapshot | None:
         now = time.time()

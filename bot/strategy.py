@@ -47,8 +47,10 @@ from .config import (
 )
 from .pricing import (
     fair_yes_prob_crypto,
+    fair_yes_prob_ornn_monthly_avg,
     fractional_kelly_binary,
     parse_crypto_contract,
+    parse_ornn_avg_contract,
     passive_buy_price,
     passive_sell_price,
     quantize_price,
@@ -151,10 +153,12 @@ def evaluate_opportunities(
     now_ts: float,
     regime: str,
     profile: StrategyProfile = PROFILE_ALPHA_NO_CUBA,
+    ornn_histories: dict[str, list[tuple[str, float]]] | None = None,
 ) -> list[Opportunity]:
-    """融合策略 A（加密障碍期权实时定价）+ 策略 B（按轨道配置重仓高 EV 主线 + Wave-2 自动接力）。"""
+    """融合策略 A1(加密障碍期权) + 策略 A2(Ornn 官方算力指数实时闭式定价) + 策略 B(轨道主线 + Wave-2)。"""
     window_end_ts = WINDOW_END.timestamp()
     opps: list[Opportunity] = []
+    ornn_map = ornn_histories or {}
 
     for m in markets:
         if m.slug in TOXIC_SLUGS:
@@ -173,7 +177,34 @@ def evaluate_opportunities(
         days_left = max(0.25, (m.end_ts - now_ts) / 86400.0)
         t_years = days_left / 365.0
 
-        # 1. 策略 A：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价
+        # 0. 策略 A2：Ornn 官方 GPU 月均租金指数实时闭式定量定价（最高优先级：客观预言机真实数据错价）
+        ospec = parse_ornn_avg_contract(m.question)
+        if ospec is not None and ospec.gpu in ornn_map:
+            ym_prefix = f"{ospec.year:04d}-{ospec.month:02d}-"
+            month_vals = [v for d, v in ornn_map[ospec.gpu] if d.startswith(ym_prefix)]
+            p_yes_ornn = fair_yes_prob_ornn_monthly_avg(ospec, month_vals)
+            if p_yes_ornn is not None:
+                for side, sb, fair_p in (("YES", m.yes, p_yes_ornn), ("NO", m.no, 1.0 - p_yes_ornn)):
+                    opp = _build_opp_from_side(
+                        m=m,
+                        theme=theme,
+                        side=side,
+                        sb=sb,
+                        fair_prob=fair_p,
+                        days_left=days_left,
+                        base_cap=min(0.24, profile.max_single_event_frac),
+                        max_event_cap=profile.max_single_event_frac,
+                        priority=1,
+                        risk_tier="quant_oracle",
+                        source=f"ornn_{ospec.gpu}_n{len(month_vals)}_last{month_vals[-1]:.2f}",
+                        min_edge=0.025,
+                        min_ann_yield=1.50,
+                    )
+                    if opp is not None:
+                        opps.append(opp)
+                continue
+
+        # 1. 策略 A1：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价
         # 仅当收益率具备显著冲前三意义（净边际 >= 1.2% 或年化 >= 120%）才占用核心资金，杜绝 0.994 低效死钱
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None and cspec.asset in crypto_snaps:
@@ -357,6 +388,7 @@ def enforce_risk_caps_and_plan(
     state: dict[str, Any],
     now_ts: float,
     profile: StrategyProfile = PROFILE_ALPHA_NO_CUBA,
+    ornn_histories: dict[str, list[tuple[str, float]]] | None = None,
 ) -> list[PlannedAction]:
     """综合风险核算、旧仓零费回收、双确认止损、提前止盈、双边套利、核心部署与零费做市吃点差。"""
     actions: list[PlannedAction] = []
@@ -458,10 +490,10 @@ def enforce_risk_caps_and_plan(
                 if (so_lp - sell_px_f) >= (tick_f - 1e-9) and (now_ts - reprice_ts_map.get(f"{sym}:sell", 0.0)) >= REPRICE_COOLDOWN_SEC:
                     need_replace_sell = True
 
-            if need_replace_sell:
+            if need_replace_sell or (len(open_sells) >= 4 and (pos.qty - open_sell_qty) >= min_sell_q):
                 for so in open_sells:
                     if so.get("id"):
-                        actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="mm_reprice_sell", order_id=str(so["id"])))
+                        actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="mm_reprice_or_consolidate_sell", order_id=str(so["id"])))
                 actions.append(
                     PlannedAction(
                         kind="SELL_LIMIT",
@@ -570,6 +602,27 @@ def enforce_risk_caps_and_plan(
                             )
                         )
             continue
+
+        # 2c-bis. Ornn 官方算力指数实时量化止损（若新公布日结算价跳涨导致理论胜率跌破市价）
+        ospec = parse_ornn_avg_contract(m.question)
+        if ospec is not None and ornn_histories and ospec.gpu in ornn_histories:
+            ym_prefix = f"{ospec.year:04d}-{ospec.month:02d}-"
+            mvals = [v for d, v in ornn_histories[ospec.gpu] if d.startswith(ym_prefix)]
+            p_yes_o = fair_yes_prob_ornn_monthly_avg(ospec, mvals)
+            if p_yes_o is not None:
+                fair_side_o = p_yes_o if side_name == "YES" else (1.0 - p_yes_o)
+                if fair_side_o < sb.best_bid - 0.020:
+                    actions.append(
+                        PlannedAction(
+                            kind="SELL_MARKET",
+                            symbol=sym,
+                            reason=f"ornn_quant_stop_fair_{fair_side_o:.3f}_bid_{sb.best_bid:.3f}",
+                            qty=pos.qty,
+                            est_price=sb.best_bid,
+                            exact_qty_text=pos.qty_text,
+                        )
+                    )
+                    continue
 
         # 2c. 加密货币实时障碍逼近预警止损
         cspec = parse_crypto_contract(m.question, m.description)

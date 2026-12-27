@@ -20,8 +20,10 @@ from bot.config import (
 )
 from bot.pricing import (
     fair_yes_prob_crypto,
+    fair_yes_prob_ornn_monthly_avg,
     gbm_barrier_touch_prob,
     parse_crypto_contract,
+    parse_ornn_avg_contract,
     passive_buy_price,
     taker_fee_per_share,
 )
@@ -357,6 +359,30 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             profile=PROFILE_ALPHA_TRI_CORE,
         )
         self.assertEqual(full_acts, [])
+
+    def test_ornn_h200_oracle_pricing_and_priority(self) -> None:
+        """硬断言：Ornn OCPI-H200 官方已结算日度序列精确闭式定价，精准捕捉 +5%+ 客观错价。"""
+        q = "Will the average Ornn H200 rental price in December 2026 be above $5.50?"
+        spec = parse_ornn_avg_contract(q)
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        vals = [
+            6.76, 6.69, 6.44, 6.07, 5.97, 5.92, 5.81, 6.14, 6.54, 6.55,
+            5.97, 5.61, 5.73, 5.65, 5.20, 5.04, 4.95, 4.94, 5.00, 5.21,
+            4.63, 5.01, 4.99, 4.63, 4.57, 4.60,
+        ]
+        p_yes = fair_yes_prob_ornn_monthly_avg(spec, vals)
+        self.assertIsNotNone(p_yes)
+        assert p_yes is not None
+        self.assertLess(p_yes, 0.11)  # 客观保守 P(NO) > 89%
+
+        m_h200 = make_market("h200-average-rental-price-in-december-2026-above-5pt50", q, 0.142, 0.146, 0.854, 0.858, vol_24h=66_000.0)
+        hist = {"H200": [(f"2026-12-{i+1:02d}", v) for i, v in enumerate(vals)]}
+        opps = evaluate_opportunities([m_h200], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_QUANT_MM, ornn_histories=hist)
+        self.assertEqual(len(opps), 1)
+        self.assertEqual(opps[0].side, "NO")
+        self.assertEqual(opps[0].priority, 1)
+        self.assertEqual(opps[0].theme, "COMPUTE_ORNN")
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""

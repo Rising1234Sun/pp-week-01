@@ -31,6 +31,84 @@ class CryptoContractSpec:
     payoff_type: str    # "barrier"（触及即YES）| "digital"（到期高于/低于即YES）
 
 
+@dataclass(frozen=True)
+class OrnnAvgContractSpec:
+    gpu: str            # "H200" | "B200" | "H100"
+    year: int           # 2026
+    month: int          # 12
+    threshold: float    # 5.50
+    direction: str      # "above" | "below"
+
+
+ORNN_AVG_RE = re.compile(
+    r"average\s+ornn\s+(h200|b200|h100)\s+rental\s+price\s+in\s+"
+    r"(january|february|march|april|may|june|july|august|september|october|november|december)\s+"
+    r"(20\d{2})\s+be\s+(above|below)\s+\$\s*([0-9]+(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
+
+MONTH_MAP = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+
+def parse_ornn_avg_contract(question: str) -> OrnnAvgContractSpec | None:
+    """解析 Ornn GPU 月均租金指数合约（如 H200 December 2026 above $5.50）。"""
+    m = ORNN_AVG_RE.search(question)
+    if not m:
+        return None
+    return OrnnAvgContractSpec(
+        gpu=m.group(1).upper(),
+        month=MONTH_MAP[m.group(2).lower()],
+        year=int(m.group(3)),
+        direction=m.group(4).lower(),
+        threshold=float(m.group(5)),
+    )
+
+
+def _days_in_month(year: int, month: int) -> int:
+    if month == 12:
+        return 31
+    if month in (4, 6, 9, 11):
+        return 30
+    if month == 2:
+        return 29 if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) else 28
+    return 31
+
+
+def fair_yes_prob_ornn_monthly_avg(
+    spec: OrnnAvgContractSpec,
+    settled_daily_values: list[float],
+) -> float | None:
+    """基于 Ornn 官方已结算日度序列与随机游走和精确闭式分布计算月均高于/低于阈值的理论胜率。"""
+    if len(settled_daily_values) < 10:
+        return None
+    total_days = _days_in_month(spec.year, spec.month)
+    n = len(settled_daily_values)
+    s_n = sum(settled_daily_values)
+    rem = total_days - n
+    # 结算规则按四舍五入至美分后严格大于 threshold（即均值 >= threshold + 0.005）
+    req_sum_above = total_days * (spec.threshold + 0.005)
+    if rem <= 0:
+        is_above = round(s_n / total_days, 2) > spec.threshold
+        p_above = 0.9995 if is_above else 0.0005
+        return p_above if spec.direction == "above" else (1.0 - p_above)
+
+    diffs = [settled_daily_values[i] - settled_daily_values[i - 1] for i in range(1, n)]
+    emp_std = math.sqrt(sum(d * d for d in diffs) / max(1, len(diffs)))
+    # 保守零漂移 + 1.10x 厚尾波动率缓冲，严防高估胜率
+    sigma_eff = max(0.22, emp_std * 1.10)
+    last_val = settled_daily_values[-1]
+    mean_rem = rem * last_val
+    # 精确解析方差：Var(sum_{k=1..m} X_{n+k}) = sigma^2 * m(m+1)(2m+1)/6
+    sum_sq = rem * (rem + 1) * (2 * rem + 1) / 6.0
+    sd_rem = sigma_eff * math.sqrt(sum_sq)
+    z = (req_sum_above - s_n - mean_rem) / max(1e-9, sd_rem)
+    p_above = max(0.0005, min(0.9995, 1.0 - norm_cdf(z)))
+    return p_above if spec.direction == "above" else (1.0 - p_above)
+
+
 def parse_crypto_contract(question: str, description: str = "") -> CryptoContractSpec | None:
     """从合约标题与结算规则中提取加密货币资产、价格门槛与障碍/数字期权结构。"""
     asset = None

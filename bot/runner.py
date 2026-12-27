@@ -22,7 +22,7 @@ from .config import (
     WINDOW_END,
     get_profile,
 )
-from .pricing import parse_crypto_contract
+from .pricing import parse_crypto_contract, parse_ornn_avg_contract
 from .strategy import determine_regime, enforce_risk_caps_and_plan, evaluate_opportunities
 
 COMMIT8_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
@@ -116,21 +116,30 @@ def run_cycle(
     instruments = client.get_open_instruments()
     markets = poly.fetch_enriched_markets(instruments)
 
-    # 动态检测所有涉及加密货币价格门槛的资产并拉取现货/波动率
+    # 动态检测所有涉及加密货币价格门槛与 Ornn 官方算力指数的合约并拉取外部真值
     needed_assets: set[str] = set()
+    needed_gpus: set[str] = set()
     for m in markets:
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None:
             needed_assets.add(cspec.asset)
+        ospec = parse_ornn_avg_contract(m.question)
+        if ospec is not None:
+            needed_gpus.add(ospec.gpu)
     crypto_snaps = {}
     for asset in sorted(needed_assets):
         snap = ext.get_crypto_snapshot(asset)
         if snap is not None:
             crypto_snaps[asset] = snap
+    ornn_histories: dict[str, list[tuple[str, float]]] = {}
+    for gpu in sorted(needed_gpus):
+        hist = ext.get_ornn_gpu_history(gpu)
+        if hist:
+            ornn_histories[gpu] = hist
 
     lb_summary = ext.get_leaderboard_summary(own_handle=client.handle)
     regime = determine_regime(now_ts, equity, day_open_equity, lb_summary)
-    opps = evaluate_opportunities(markets, crypto_snaps, now_ts, regime, profile=profile)
+    opps = evaluate_opportunities(markets, crypto_snaps, now_ts, regime, profile=profile, ornn_histories=ornn_histories)
     actions = enforce_risk_caps_and_plan(
         equity=equity,
         cash=cash,
@@ -144,6 +153,7 @@ def run_cycle(
         state=state,
         now_ts=now_ts,
         profile=profile,
+        ornn_histories=ornn_histories,
     )
 
     def next_coid() -> str:

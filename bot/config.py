@@ -148,25 +148,25 @@ PROFILE_ALPHA_TRI_CORE = StrategyProfile(
     },
 )
 
-# 轨道 C（科学旗舰号 lindenline-desk）：纯 0% 吃单费 + 52% 主动双边零费做市收割点差 + 44% 零费高确定性 Carry/加密期权/Wave-2
-# 专为 γ=10 打造：消除首日吃单与点差浮亏，追求每日稳定正已实现收益与超低日内方差
+# 轨道 C（科学旗舰号 lindenline-desk）：纯 0% 吃单费 + 主动双边零费做市 + 客观预言机定量错价(Ornn/Crypto) + Carry/Wave-2
+# 专为 γ=10 打造：消除首日吃单与点差浮亏，客观预言机错价单标最高 24%，非预言机核心锚点严控 <=14%
 PROFILE_ALPHA_QUANT_MM = StrategyProfile(
     name="alpha_quant_mm",
-    max_single_event_frac=0.16,
-    max_cluster_frac=0.28,
+    max_single_event_frac=0.24,
+    max_cluster_frac=0.30,
     max_total_deploy_frac=0.96,
     excluded_themes=frozenset(),
-    mm_budget_frac=0.52,
+    mm_budget_frac=0.44,
     recycle_legacy=False,
     passive_only=True,
-    mm_per_symbol_frac=0.10,
+    mm_per_symbol_frac=0.09,
     mm_cluster_cap_frac=0.14,
     anchors={
-        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.14, 1, "alpha"),
-        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.14, 2, "alpha"),
-        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.10, 3, "alpha"),
-        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.08, 4, "alpha"),
-        "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.06, 5, "alpha"),
+        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.12, 2, "alpha"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.14, 3, "alpha"),
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.10, 4, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.08, 5, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.06, 6, "alpha"),
     },
 )
 
@@ -196,6 +196,8 @@ def classify_theme(slug: str, question: str = "", event_slug: str = "") -> str:
         return "IRAN"
     if any(k in text for k in ("best-ai-model", "best ai model", "lmarena", "openai", "google-have-the-best-ai")):
         return "AI_LEADERBOARD"
+    if any(k in text for k in ("ornn", "h200", "b200", "rental-price")):
+        return "COMPUTE_ORNN"
     if any(k in text for k in ("bitcoin", "btc", "satoshi")):
         return "CRYPTO_BTC"
     if any(k in text for k in ("ethereum", "eth-")):
