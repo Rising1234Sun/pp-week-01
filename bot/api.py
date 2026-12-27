@@ -233,14 +233,12 @@ class PredictedClient:
             cur_qty = max_order_usd / eff_price
 
         for attempt in range(4):
-            if exact_qty_text and attempt == 0 and side == "sell":
-                qty_str = exact_qty_text
-            else:
-                if cur_qty < MIN_ORDER_QTY and side == "buy":
-                    return None
-                qty_str = floor_decimal_str(cur_qty, 2)
-                if float(qty_str) <= 0.0:
-                    return None
+            # 平台预测合约 qty_increment 统一为 0.01，卖单若直传 5 位小数持仓（如 8126.82313）会触发 422 拒绝，统一向下取整至 2 位小数
+            if cur_qty < MIN_ORDER_QTY and side == "buy":
+                return None
+            qty_str = floor_decimal_str(cur_qty, 2)
+            if float(qty_str) <= 0.0:
+                return None
 
             coid = client_order_id_fn()
             req: dict[str, Any] = {

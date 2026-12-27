@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from bot.api import BinaryMarket, CryptoVolSnapshot, Position, SideBook
+from bot.api import BinaryMarket, CryptoVolSnapshot, Position, PredictedClient, SideBook
 from bot.config import (
     MAX_SINGLE_ORDER_FRAC,
     PROFILE_ALPHA_NO_CUBA,
@@ -297,9 +297,26 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertEqual(full_acts, [])
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
-        """硬断言：全量分页标签无截断 + main.py 双次输出字节级一致。"""
+        """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
         orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
         self.assertEqual(check_paginated_compliance(orders, "deadbeef")["tagged_share"], 1.0)
+
+        # 验证 5 位小数卖单自动截断至 0.01 步长，杜绝 HTTP 422 拒绝
+        sent_payloads: list[dict] = []
+        pc = PredictedClient(api_key="dummy")
+        pc.post = lambda _p, payload: (sent_payloads.append(payload) or {"order": {"status": "accepted"}})  # type: ignore[method-assign]
+        pc.place_prediction_order(
+            client_order_id_fn=lambda: "mf1.deadbeef.1",
+            symbol="US_STRIKE_ON_CUBA_BY_DECEMBER_31_NO.POLYMARKET",
+            side="sell",
+            order_type="limit",
+            qty=8126.82313,
+            equity=100_000.0,
+            est_price=0.878,
+            limit_price="0.878",
+            exact_qty_text="8126.82313",
+        )
+        self.assertEqual(sent_payloads[0]["qty"], "8126.82")
 
         repo_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:

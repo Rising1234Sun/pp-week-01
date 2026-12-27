@@ -50,9 +50,11 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+TAGGED_COID_RE = re.compile(r"^mf1\.[0-9a-f]{8}\.\d+$", re.IGNORECASE)
+
+
 def check_paginated_compliance(all_orders: list[dict[str, Any]], commit8: str) -> dict[str, Any]:
-    """基于全量分页订单精确核算标签占比与成交数（严禁使用 limit=250 截断估算）。"""
-    prefix = f"mf1.{commit8}."
+    """基于全量分页订单精确核算标签占比与成交数（与 predicted.gg 门禁一致，严禁 limit=250 截断）。"""
     accepted = 0
     tagged = 0
     for o in all_orders:
@@ -62,7 +64,7 @@ def check_paginated_compliance(all_orders: list[dict[str, Any]], commit8: str) -
             continue
         if o.get("status") in ("accepted", "partially_filled", "filled", "cancelled", "expired"):
             accepted += 1
-            if coid.startswith(prefix):
+            if TAGGED_COID_RE.match(coid):
                 tagged += 1
     share = (tagged / accepted) if accepted > 0 else 1.0
     return {"orders_accepted": accepted, "tagged_orders": tagged, "tagged_share": share}
