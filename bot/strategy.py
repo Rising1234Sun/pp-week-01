@@ -774,6 +774,35 @@ def enforce_risk_caps_and_plan(
     max_deploy_usd = equity * (DEFEND_DEPLOY_FRAC if regime == "DEFEND_LEAD" else profile.max_total_deploy_frac)
     avail_cash = max(0.0, min(cash - equity * 0.02, max_deploy_usd - total_deployed))
 
+    # 4b. 客观预言机/定量套利优先级抢占：若高优先级 quant_oracle/quant_crypto 缺资金，先撤回尚未成交的闲置 MM 买单让路
+    oracle_shortfall = 0.0
+    for opp in opportunities:
+        if opp.risk_tier in ("quant_oracle", "quant_crypto"):
+            cap_usd = equity * min(opp.target_frac, profile.max_single_event_frac)
+            room = min(cap_usd - event_exposure.get(opp.slug, 0.0), equity * profile.max_cluster_frac - cluster_exposure.get(opp.theme, 0.0))
+            if room > MIN_ORDER_NOTIONAL_USD:
+                oracle_shortfall += room
+    if oracle_shortfall > avail_cash + 1000.0:
+        need_free = oracle_shortfall - avail_cash
+        for mm_sym in sorted(mm_symbols.keys(), key=lambda s: mm_symbols[s][0].volume_24h):
+            if need_free <= 0.0:
+                break
+            for mo in list(open_buy_orders_by_sym.get(mm_sym, [])):
+                oid = str(mo.get("id") or "")
+                if not oid:
+                    continue
+                rem_q = max(0.0, float(mo.get("qty") or 0.0) - float(mo.get("filled_qty") or 0.0))
+                res_u = rem_q * float(mo.get("limit_price") or 0.0)
+                actions.append(PlannedAction(kind="CANCEL", symbol=mm_sym, reason="mm_yield_to_oracle", order_id=oid))
+                open_buy_orders_by_sym[mm_sym].remove(mo)
+                total_deployed = max(0.0, total_deployed - res_u)
+                mm_exposure = max(0.0, mm_exposure - res_u)
+                avail_cash = max(0.0, min(cash - equity * 0.02, max_deploy_usd - total_deployed))
+                kept_open_count = max(0, kept_open_count - 1)
+                need_free -= res_u
+                if need_free <= 0.0:
+                    break
+
     for m, combined_cost, edge_arb in arbs:
         if kept_open_count + 2 > MAX_OPEN_ORDERS:
             break

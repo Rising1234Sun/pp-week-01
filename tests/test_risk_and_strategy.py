@@ -384,6 +384,30 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertEqual(opps[0].priority, 1)
         self.assertEqual(opps[0].theme, "COMPUTE_ORNN")
 
+        # 闲置 MM 买单占满预算时，高优先级 Ornn 预言机错价应自动撤回闲置 MM 买单让路并挂满单笔上限
+        m_fed = make_market(
+            "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506",
+            "Will the Fed increase interest rates by 25 bps?",
+            0.90, 0.91, 0.09, 0.10, end_iso="2027-01-28T04:59:00Z", tick="0.01", vol_24h=200_000.0,
+        )
+        acts = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=96_000.0,
+            positions={},
+            open_orders=[{"id": "mm_idle", "symbol": m_fed.yes.symbol, "side": "buy", "qty": "100000", "filled_qty": "0", "limit_price": "0.9"}],
+            markets=[m_h200, m_fed],
+            opportunities=opps,
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={},
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_QUANT_MM,
+            ornn_histories=hist,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "mm_idle" and a.reason == "mm_yield_to_oracle" for a in acts))
+        self.assertTrue(any(a.kind == "BUY_LIMIT" and a.symbol == m_h200.no.symbol and a.qty * float(a.limit_price) >= 15_000.0 for a in acts))
+
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
         orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
