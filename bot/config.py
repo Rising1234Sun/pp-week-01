@@ -44,25 +44,30 @@ ARB_MAX_COMBINED_COST = 0.992
 EARLY_TAKE_PROFIT_BID = 0.988     # 中风险核心持仓提前收敛至 0.988+ 时被动止盈轮动
 EARLY_TP_MIN_CAPTURE = 0.86       # 至少兑现 86% 初始理论收益
 STOP_LOSS_DROP_FRAC = 0.12        # 核心持仓相对 avg_cost 跌超 12% 触发止损
-MM_STOP_LOSS_DROP_FRAC = 0.06     # 做市库存跌超 6% 触发止损
+MM_STOP_LOSS_DROP_FRAC = 0.05     # 做市库存跌超 5% 触发硬止损（严控 γ=10 日回撤）
+MM_ADVERSE_BREAKEVEN_FRAC = 0.03  # 做市库存浮亏达 3% 时卖单降至保本被动离场
 STOP_LOSS_CONFIRM_TICKS = 2       # 防薄盘口毛刺：连续 2 个周期确认才触发止损
 DAILY_DD_FREEZE_FRAC = -0.025     # 当日浮亏达 -2.5% 冻结新增中风险仓位
 FINAL_LOCK_SEC = 600              # 截稿前 10 分钟清空未成交挂单并锁仓合规
-REPRICE_COOLDOWN_SEC = 90         # 单合约挂单改价冷却，防止刷单
+REPRICE_COOLDOWN_SEC = 45         # 单合约挂单改价冷却（45s 紧跟盘口同时防止刷单）
 ULTRA_SAFE_CROSS_PRICE = 0.990    # 极高确定性短债微跨门槛
 ULTRA_SAFE_WAIT_SEC = 900         # 极高确定性短债超时阈值
-ALPHA_CROSS_WAIT_SEC = 360        # 核心 Alpha 合约贴问价排队 6 分钟未成则轻跨一档防踏空
+ALPHA_CROSS_WAIT_SEC = 360        # 非纯被动模式超时轻跨阈值
 ALPHA_CROSS_MIN_NET_EDGE = 0.015  # 超时轻跨最低扣费后净优势 (1.5%)
-ALPHA_CROSS_MAX_SPREAD = 0.015    # 超时轻跨最大点差
+ALPHA_CROSS_MAX_SPREAD = 0.006    # 仅允许窄点差（<=0.6¢）轻跨，彻底杜绝宽点差自损
 LEGACY_CUBA_PASSIVE_WAIT_SEC = 900  # A号清古巴旧仓：先零费挂卖 15 分钟，未成再市价清零
 LEGACY_BOND_PASSIVE_WAIT_SEC = 900  # A号清 0.990+ 死债：先零费挂卖 15 分钟，未成且亏<=2跳直接解锁现金
 UTC_SPLIT_GUARD_MIN = 15          # UTC 00:00 切段前 15 分钟若当日大赚 >= +2% 暂缓新开仓
 
-# 零费被动做市（Spread Capture）精选高流动独立白名单（与伊朗/古巴/AI核心主题100%零相关）
+# 零费被动双边做市（Spread Harvester）精选高流动低方差白名单（日成交 $70k–$556k，点差 0.5¢–1.5¢）
+# 注：含 CUBA 主题标会在零古巴轨道(Desk A)自动被 excluded_themes 过滤
 MM_WHITELIST: dict[str, str] = {
     "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506": "YES",
+    "will-there-be-no-change-in-fed-interest-rates-after-the-january-2027-meeting-20260729233815505": "NO",
     "will-satoshi-move-any-bitcoin-by-june-30-2027": "NO",
     "will-jean-luc-mlenchon-win-the-2027-french-presidential-election": "NO",
+    "israel-x-iran-ceasefire-continues-through-january-31-2027": "YES",
+    "will-the-us-invade-cuba-in-2026": "NO",
 }
 
 # 经核查存在结算规则争议、主观裁决或高方差赌博风险的硬排除清单
@@ -94,39 +99,44 @@ class StrategyProfile:
     anchors: dict[str, AnchorSpec]
     mm_budget_frac: float
     recycle_legacy: bool
+    passive_only: bool = True
+    mm_per_symbol_frac: float = 0.08
+    mm_cluster_cap_frac: float = 0.14
 
 
-# 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI(25%-45%) + 伊朗(50%) + 零费做市/Wave-2(8%)
-# 若古巴突发黑天鹅前 5 全爆仓，本号零伤直接夺冠；OpenAI 轮换下架时自动由 Google NO 顶满 25% 承接 AI 仓位
+# 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI/伊朗主线 + 22% 零费做市激活闲置现金 + Wave-2
 PROFILE_ALPHA_NO_CUBA = StrategyProfile(
     name="alpha_no_cuba",
     max_single_event_frac=0.25,
     max_cluster_frac=0.52,
     max_total_deploy_frac=0.96,
     excluded_themes=frozenset({"CUBA"}),
-    mm_budget_frac=0.08,
+    mm_budget_frac=0.22,
     recycle_legacy=True,
+    passive_only=True,
+    mm_per_symbol_frac=0.06,
+    mm_cluster_cap_frac=0.10,
     anchors={
-        # AI 榜单集群（45%上限）：LMArena GPT-6.3 Astra 领先 +23~30 Elo，12/31 17:00Z 率先结算
         "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.25, 1, "alpha"),
         "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.25, 2, "alpha"),
-        # 伊朗停火集群（52%上限）：Dec 28 明日率先结算释放现金，Dec 31 20:29Z 全部落袋进入 48h Wave-2
         "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.25, 3, "alpha"),
         "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.20, 4, "alpha"),
         "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.07, 5, "alpha"),
     },
 )
 
-# 轨道 B（冲锋二号 alderline-desk）：三核不相关重仓（伊朗35% + 古巴32% + AI25%）+ 零费做市(8%) + 54h Wave-2 复利
-# OpenAI 轮换下架时自动由 Google NO 承接 25% AI 仓位（AI 集群封顶 36%），消除资金闲置
+# 轨道 B（二号 alderline-desk）：三核持有 + 14% 零费做市激活闲置现金 + Wave-2
 PROFILE_ALPHA_TRI_CORE = StrategyProfile(
     name="alpha_tri_core",
     max_single_event_frac=0.25,
     max_cluster_frac=0.36,
     max_total_deploy_frac=0.96,
     excluded_themes=frozenset(),
-    mm_budget_frac=0.08,
+    mm_budget_frac=0.14,
     recycle_legacy=False,
+    passive_only=True,
+    mm_per_symbol_frac=0.05,
+    mm_cluster_cap_frac=0.08,
     anchors={
         "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.25, 1, "alpha"),
         "us-strike-on-cuba-by-december-31": AnchorSpec("NO", 0.915, 0.25, 2, "alpha"),
@@ -137,9 +147,32 @@ PROFILE_ALPHA_TRI_CORE = StrategyProfile(
     },
 )
 
+# 轨道 C（科学旗舰号 lindenline-desk）：纯 0% 吃单费 + 52% 主动双边零费做市收割点差 + 44% 零费高确定性 Carry/加密期权/Wave-2
+# 专为 γ=10 打造：消除首日吃单与点差浮亏，追求每日稳定正已实现收益与超低日内方差
+PROFILE_ALPHA_QUANT_MM = StrategyProfile(
+    name="alpha_quant_mm",
+    max_single_event_frac=0.16,
+    max_cluster_frac=0.28,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset(),
+    mm_budget_frac=0.52,
+    recycle_legacy=False,
+    passive_only=True,
+    mm_per_symbol_frac=0.10,
+    mm_cluster_cap_frac=0.14,
+    anchors={
+        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.14, 1, "alpha"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.14, 2, "alpha"),
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.10, 3, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.08, 4, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.06, 5, "alpha"),
+    },
+)
+
 PROFILES: dict[str, StrategyProfile] = {
     "alpha_no_cuba": PROFILE_ALPHA_NO_CUBA,
     "alpha_tri_core": PROFILE_ALPHA_TRI_CORE,
+    "alpha_quant_mm": PROFILE_ALPHA_QUANT_MM,
 }
 
 # 向后兼容默认锚点引用

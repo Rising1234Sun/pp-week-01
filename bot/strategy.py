@@ -29,6 +29,7 @@ from .config import (
     MIN_NET_EDGE_PASSIVE,
     MIN_ORDER_NOTIONAL_USD,
     MIN_ORDER_QTY,
+    MM_ADVERSE_BREAKEVEN_FRAC,
     MM_STOP_LOSS_DROP_FRAC,
     MM_WHITELIST,
     PROFILE_ALPHA_NO_CUBA,
@@ -322,6 +323,28 @@ def _build_opp_from_side(
     )
 
 
+def _mm_target_bid_price(sb: SideBook) -> str | None:
+    """计算零费做市买单价：1-tick 点差挂买一；多 tick 点差挂买一+1 tick 抢占队首且保留点差空间，严格 < best_ask 保 0% 手续费。"""
+    if sb.best_bid is None or sb.best_ask is None:
+        return None
+    tick_f = float(sb.price_increment)
+    spread = sb.best_ask - sb.best_bid
+    # 1-tick 点差直接挂买一；>=3 ticks 宽点差挂买一+1 tick 抢队首且保留足够盈利点差
+    cap = (sb.best_bid + tick_f) if spread >= (3.0 * tick_f - 1e-9) else sb.best_bid
+    return passive_buy_price(sb.best_bid, sb.best_ask, sb.price_increment, max_price=cap)
+
+
+def _anchor_passive_buy_price(opp: Opportunity, passive_only: bool) -> str | None:
+    """计算核心锚点零费买单价：passive_only 模式下优先挂买一/买一+1 tick（杜绝吃宽点差产生瞬间估值回撤）。"""
+    tick_f = float(opp.price_increment)
+    spread = opp.best_ask - opp.best_bid
+    if passive_only:
+        cap = (opp.best_bid + tick_f) if spread >= (2.0 * tick_f - 1e-9) else opp.best_bid
+        cap = min(cap, opp.fair_prob - MIN_NET_EDGE_PASSIVE)
+        return passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=cap)
+    return passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=opp.fair_prob - MIN_NET_EDGE_PASSIVE)
+
+
 def enforce_risk_caps_and_plan(
     *,
     equity: float,
@@ -391,8 +414,11 @@ def enforce_risk_caps_and_plan(
         has_open_sell = bool(open_sell_orders_by_sym.get(sym))
         mid_px = 0.5 * (sb.best_bid + sb.best_ask)
 
-        # 2a. 做市白名单库存管理：成交后立即挂严格 > best_bid 的零费被动卖单收割点差
+        # 2a. 做市白名单库存管理：支持增量补挂、1-tick 紧跟动态改价、逆向保本退出与 5% 双确认硬止损
         if sym in mm_symbols:
+            min_sell_q = max(MIN_ORDER_QTY, sb.min_qty)
+            if pos.qty < min_sell_q:
+                continue
             if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - MM_STOP_LOSS_DROP_FRAC):
                 stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
                 if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
@@ -414,22 +440,56 @@ def enforce_risk_caps_and_plan(
             else:
                 stop_strikes[sym] = 0
 
-            if not has_open_sell:
-                tick_f = float(sb.price_increment)
-                min_tp = max(pos.avg_cost + max(tick_f, 0.005), sb.best_bid + tick_f)
-                sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=min_tp)
-                if sell_px:
-                    actions.append(
-                        PlannedAction(
-                            kind="SELL_LIMIT",
-                            symbol=sym,
-                            reason=f"mm_zero_fee_take_spread_avg_{pos.avg_cost:.3f}",
-                            qty=pos.qty,
-                            limit_price=sell_px,
-                            est_price=float(sell_px),
-                            exact_qty_text=pos.qty_text,
-                        )
+            tick_f = float(sb.price_increment)
+            # 逆向选择保护：若买盘中价跌破均价 3%，将止盈目标降至保本附近优先回收现金
+            if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - MM_ADVERSE_BREAKEVEN_FRAC):
+                min_tp = max(pos.avg_cost, sb.best_bid + tick_f)
+            else:
+                min_tp = max(pos.avg_cost + max(tick_f, 0.004), sb.best_bid + tick_f)
+            sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=min_tp)
+            if not sell_px:
+                continue
+            sell_px_f = float(sell_px)
+            open_sells = open_sell_orders_by_sym.get(sym, [])
+            open_sell_qty = sum(max(0.0, float(so.get("qty") or 0.0) - float(so.get("filled_qty") or 0.0)) for so in open_sells)
+
+            need_replace_sell = False
+            for so in open_sells:
+                so_lp = float(so.get("limit_price") or 0.0)
+                if so_lp <= sb.best_bid + 1e-9:
+                    need_replace_sell = True
+                elif abs(so_lp - sell_px_f) >= (tick_f - 1e-9) and (now_ts - reprice_ts_map.get(f"{sym}:sell", 0.0)) >= REPRICE_COOLDOWN_SEC:
+                    need_replace_sell = True
+
+            if need_replace_sell:
+                for so in open_sells:
+                    if so.get("id"):
+                        actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="mm_reprice_sell", order_id=str(so["id"])))
+                actions.append(
+                    PlannedAction(
+                        kind="SELL_LIMIT",
+                        symbol=sym,
+                        reason=f"mm_zero_fee_take_spread_avg_{pos.avg_cost:.3f}",
+                        qty=pos.qty,
+                        limit_price=sell_px,
+                        est_price=sell_px_f,
+                        exact_qty_text=pos.qty_text,
                     )
+                )
+                reprice_ts_map[f"{sym}:sell"] = now_ts
+            elif (pos.qty - open_sell_qty) >= min_sell_q:
+                delta_qty = pos.qty - open_sell_qty
+                actions.append(
+                    PlannedAction(
+                        kind="SELL_LIMIT",
+                        symbol=sym,
+                        reason=f"mm_zero_fee_take_spread_avg_{pos.avg_cost:.3f}",
+                        qty=delta_qty,
+                        limit_price=sell_px,
+                        est_price=sell_px_f,
+                    )
+                )
+                reprice_ts_map[f"{sym}:sell"] = now_ts
             continue
 
         # 2b. 轨道 A 遗留非目标旧仓回收（古巴隔离清零 + 0.990+ 死债零费换现，15分钟未成自动解锁）
@@ -574,14 +634,13 @@ def enforce_risk_caps_and_plan(
     # 3. 统计全部在持与在途买单敞口
     event_exposure: dict[str, float] = {}
     cluster_exposure: dict[str, float] = {}
+    mm_cluster_exposure: dict[str, float] = {}
     mm_exposure = 0.0
     total_deployed = 0.0
 
     for sym, pos in positions.items():
         val = max(pos.market_value, pos.cost_basis)
         total_deployed += val
-        if sym in mm_symbols:
-            mm_exposure += val
         info = market_by_sym.get(sym)
         if info:
             m = info[0]
@@ -592,6 +651,9 @@ def enforce_risk_caps_and_plan(
             th = classify_theme(sym, sym, sym)
             event_exposure[sym] = event_exposure.get(sym, 0.0) + val
             cluster_exposure[th] = cluster_exposure.get(th, 0.0) + val
+        if sym in mm_symbols:
+            mm_exposure += val
+            mm_cluster_exposure[th] = mm_cluster_exposure.get(th, 0.0) + val
 
     open_buy_orders_by_sym: dict[str, list[dict[str, Any]]] = {}
     kept_open_count = 0
@@ -613,27 +675,34 @@ def enforce_risk_caps_and_plan(
             cancel_reason = "no_longer_qualified"
         elif is_mm:
             m_mm, sb_mm = mm_symbols[sym]
-            if regime != "DEPLOY" or sb_mm.best_bid is None or sb_mm.best_ask is None:
+            tick_mm = float(sb_mm.price_increment)
+            target_mm_str = _mm_target_bid_price(sb_mm)
+            if regime != "DEPLOY" or target_mm_str is None:
                 should_cancel = True
                 cancel_reason = "mm_pause_regime"
-            elif lp >= sb_mm.best_ask:
+            elif lp >= (sb_mm.best_ask or 1.0) - 1e-9:
                 should_cancel = True
                 cancel_reason = "mm_would_cross"
-            elif (sb_mm.best_bid - lp) >= float(sb_mm.price_increment) * 2 and (now_ts - reprice_ts_map.get(sym, 0.0)) >= REPRICE_COOLDOWN_SEC:
+            elif abs(float(target_mm_str) - lp) >= (tick_mm - 1e-9) and (now_ts - reprice_ts_map.get(sym, 0.0)) >= REPRICE_COOLDOWN_SEC:
                 should_cancel = True
-                cancel_reason = "mm_reprice_bid"
+                cancel_reason = "mm_reprice_1tick"
         else:
             assert opp is not None
             tick = float(opp.price_increment)
+            desired_str = _anchor_passive_buy_price(opp, profile.passive_only)
+            desired_px = float(desired_str) if desired_str else opp.passive_price
             reprice_step = tick if tick >= 0.01 else (2.0 * tick)
             last_rp = reprice_ts_map.get(sym, 0.0)
             if lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
                 should_cancel = True
                 cancel_reason = "above_fair_cap"
-            elif (opp.passive_price - lp) >= (reprice_step - 1e-9) and (now_ts - last_rp) >= REPRICE_COOLDOWN_SEC:
+            elif profile.passive_only and lp >= opp.best_ask - 1e-9:
+                should_cancel = True
+                cancel_reason = "would_cross_passive_only"
+            elif (desired_px - lp) >= (reprice_step - 1e-9) and (now_ts - last_rp) >= REPRICE_COOLDOWN_SEC:
                 should_cancel = True
                 cancel_reason = "reprice_chase_bid"
-            elif lp >= opp.best_ask and opp.best_ask < ULTRA_SAFE_CROSS_PRICE and (opp.fair_prob - opp.best_ask - taker_fee_per_share(opp.best_ask)) < ALPHA_CROSS_MIN_NET_EDGE:
+            elif not profile.passive_only and lp >= opp.best_ask and opp.best_ask < ULTRA_SAFE_CROSS_PRICE and (opp.fair_prob - opp.best_ask - taker_fee_per_share(opp.best_ask)) < ALPHA_CROSS_MIN_NET_EDGE:
                 should_cancel = True
                 cancel_reason = "would_cross_low_edge"
 
@@ -646,7 +715,10 @@ def enforce_risk_caps_and_plan(
             res_usd = rem_qty * lp
             total_deployed += res_usd
             if is_mm:
+                m_mm = mm_symbols[sym][0]
+                th_mm = classify_theme(m_mm.slug, m_mm.question, m_mm.event_slug)
                 mm_exposure += res_usd
+                mm_cluster_exposure[th_mm] = mm_cluster_exposure.get(th_mm, 0.0) + res_usd
             if opp:
                 event_exposure[opp.slug] = event_exposure.get(opp.slug, 0.0) + res_usd
                 cluster_exposure[opp.theme] = cluster_exposure.get(opp.theme, 0.0) + res_usd
@@ -709,13 +781,15 @@ def enforce_risk_caps_and_plan(
             net_cross_edge = opp.fair_prob - q_ask_f - taker_f
 
             allow_bond_cross = (
-                opp.best_ask >= ULTRA_SAFE_CROSS_PRICE
+                not profile.passive_only
+                and opp.best_ask >= ULTRA_SAFE_CROSS_PRICE
                 and net_cross_edge >= 0.0008
                 and q_ask_f > cur_max_lp + 1e-9
                 and (waited >= ULTRA_SAFE_WAIT_SEC or need_fast_compliance_fills)
             )
             allow_alpha_cross = (
-                opp.risk_tier in ("alpha", "quant_crypto", "wave2")
+                not profile.passive_only
+                and opp.risk_tier in ("alpha", "quant_crypto", "wave2")
                 and waited >= ALPHA_CROSS_WAIT_SEC
                 and (opp.best_ask - opp.best_bid) <= ALPHA_CROSS_MAX_SPREAD + 1e-9
                 and net_cross_edge >= ALPHA_CROSS_MIN_NET_EDGE
@@ -759,7 +833,8 @@ def enforce_risk_caps_and_plan(
             continue
 
         use_ultra_safe_cross = (
-            need_fast_compliance_fills
+            not profile.passive_only
+            and need_fast_compliance_fills
             and opp.best_ask >= ULTRA_SAFE_CROSS_PRICE
             and taker_fee_rate_of_notional(opp.best_ask) <= 0.0006
             and (opp.fair_prob - opp.best_ask - taker_fee_per_share(opp.best_ask)) >= 0.0008
@@ -771,7 +846,7 @@ def enforce_risk_caps_and_plan(
             qty = alloc_usd / entry_px
             reason = f"{opp.source}_compliance_bond_cross"
         else:
-            lp_str = passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=opp.fair_prob - MIN_NET_EDGE_PASSIVE)
+            lp_str = _anchor_passive_buy_price(opp, profile.passive_only)
             if lp_str is None:
                 continue
             entry_px = float(lp_str)
@@ -801,28 +876,41 @@ def enforce_risk_caps_and_plan(
         avail_cash = max(0.0, avail_cash - alloc_usd)
         kept_open_count += 1
 
-    # 6. 零费被动做市吃点差子策略（MM Sleeve）：仅在 DEPLOY 态用机动池做 0% 买 + 0% 卖滚动增益
+    # 6. 零费被动双边做市引擎（MM Engine V4）：高流动低方差标的 1-tick 紧跟买一接货 + 0 费挂卖收割点差
     if regime == "DEPLOY" and profile.mm_budget_frac > 0.0:
         mm_cap_usd = equity * profile.mm_budget_frac
-        per_mm_cap = equity * min(0.04, profile.mm_budget_frac * 0.5)
-        for sym, (m_mm, sb_mm) in mm_symbols.items():
+        per_mm_cap = equity * profile.mm_per_symbol_frac
+        cluster_mm_cap = equity * profile.mm_cluster_cap_frac
+        # 按 24h 成交量降序优先分配做市预算给换手最快的标的
+        ordered_mm = sorted(mm_symbols.items(), key=lambda kv: -kv[1][0].volume_24h)
+        for sym, (m_mm, sb_mm) in ordered_mm:
             if kept_open_count >= MAX_OPEN_ORDERS:
                 break
             if mm_exposure >= mm_cap_usd - MIN_ORDER_NOTIONAL_USD or avail_cash < MIN_ORDER_NOTIONAL_USD:
                 break
-            if sym in positions or sym in open_buy_orders_by_sym:
+            if sym in open_buy_orders_by_sym:
+                continue
+            # 库存感知保护：若已有半仓以上未出货库存，暂停加买，等卖单兑现点差后再轮转
+            held_mv = positions[sym].market_value if sym in positions else 0.0
+            if held_mv >= per_mm_cap * 0.50:
                 continue
             if sb_mm.best_bid is None or sb_mm.best_ask is None:
                 continue
+            if m_mm.volume_24h < 40_000.0:
+                continue
+            if m_mm.one_day_change is not None and abs(m_mm.one_day_change) > 0.12:
+                continue
             spread = sb_mm.best_ask - sb_mm.best_bid
             mid = 0.5 * (sb_mm.best_bid + sb_mm.best_ask)
-            if not (0.78 <= mid <= 0.96 and 0.008 <= spread <= 0.025):
+            if not (0.78 <= mid <= 0.965 and 0.004 <= spread <= 0.025):
                 continue
-            # 挂买一（严格 < 卖一，0% 手续费）
-            lp_mm = passive_buy_price(sb_mm.best_bid, sb_mm.best_ask, sb_mm.price_increment, max_price=sb_mm.best_bid)
+            lp_mm = _mm_target_bid_price(sb_mm)
             if lp_mm is None:
                 continue
-            mm_alloc = min(per_mm_cap, mm_cap_usd - mm_exposure, avail_cash, equity * MAX_SINGLE_ORDER_FRAC)
+            th_mm = classify_theme(m_mm.slug, m_mm.question, m_mm.event_slug)
+            sym_room = per_mm_cap - held_mv
+            th_room = cluster_mm_cap - mm_cluster_exposure.get(th_mm, 0.0)
+            mm_alloc = min(sym_room, th_room, mm_cap_usd - mm_exposure, avail_cash, equity * MAX_SINGLE_ORDER_FRAC)
             if mm_alloc < MIN_ORDER_NOTIONAL_USD:
                 continue
             mm_qty = mm_alloc / float(lp_mm)
@@ -836,11 +924,13 @@ def enforce_risk_caps_and_plan(
                     qty=mm_qty,
                     limit_price=lp_mm,
                     est_price=float(lp_mm),
-                    theme=classify_theme(m_mm.slug, m_mm.question, m_mm.event_slug),
+                    theme=th_mm,
                     slug=m_mm.slug,
                 )
             )
+            reprice_ts_map[sym] = now_ts
             mm_exposure += mm_alloc
+            mm_cluster_exposure[th_mm] = mm_cluster_exposure.get(th_mm, 0.0) + mm_alloc
             avail_cash = max(0.0, avail_cash - mm_alloc)
             kept_open_count += 1
 

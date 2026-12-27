@@ -13,6 +13,7 @@ from bot.api import BinaryMarket, CryptoVolSnapshot, Position, PredictedClient, 
 from bot.config import (
     MAX_SINGLE_ORDER_FRAC,
     PROFILE_ALPHA_NO_CUBA,
+    PROFILE_ALPHA_QUANT_MM,
     PROFILE_ALPHA_TRI_CORE,
     TOXIC_SLUGS,
     classify_theme,
@@ -154,19 +155,65 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertGreater(sum(by_cluster.values()), 65_000.0)
 
     def test_zero_fee_mm_sleeve_bid_and_take_spread(self) -> None:
-        """硬断言：零费做市子策略挂买一 (< best_ask)，成交后自动挂卖一以上零费止盈收割点差。"""
+        """硬断言：零费做市引擎 1-tick 动态跟价、增量库存补挂卖单、主题限额且 Desk A 零古巴隔离。"""
         m_fed = make_market(
             "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506",
             "Will the Fed increase interest rates by 25 bps after the January 2027 meeting?",
-            0.89, 0.90, 0.10, 0.11,
+            0.90, 0.91, 0.09, 0.10,
             end_iso="2027-01-28T04:59:00Z",
             tick="0.01",
+            vol_24h=230_000.0,
         )
+        m_invade = make_market(
+            "will-the-us-invade-cuba-in-2026",
+            "Will the US invade Cuba in 2026?",
+            0.047, 0.053, 0.947, 0.953,
+            end_iso="2027-01-01T04:59:00Z",
+            tick="0.001",
+            vol_24h=550_000.0,
+        )
+        # Desk C (alpha_quant_mm) 应挂买一(0.90)与多tick买一+1(0.948)，严守 0% 费不跨卖一
         acts_buy = enforce_risk_caps_and_plan(
             equity=100_000.0,
-            cash=50_000.0,
+            cash=90_000.0,
             positions={},
             open_orders=[],
+            markets=[m_fed, m_invade],
+            opportunities=[],
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={},
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_QUANT_MM,
+        )
+        by_sym = {a.symbol: a for a in acts_buy if a.reason == "mm_zero_fee_passive_bid"}
+        self.assertEqual(by_sym[m_fed.yes.symbol].limit_price, "0.9")
+        self.assertEqual(by_sym[m_invade.no.symbol].limit_price, "0.948")
+
+        # Desk A (alpha_no_cuba) 绝不对古巴做市
+        acts_a = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=90_000.0,
+            positions={},
+            open_orders=[],
+            markets=[m_fed, m_invade],
+            opportunities=[],
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={},
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_NO_CUBA,
+        )
+        self.assertFalse(any(a.symbol == m_invade.no.symbol for a in acts_a))
+
+        # 1-tick 改价验证：旧单挂 0.89 落后买一 0.90 仅 1 tick 时必须撤单重挂
+        acts_reprice = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=90_000.0,
+            positions={},
+            open_orders=[{"id": "mm1", "symbol": m_fed.yes.symbol, "side": "buy", "qty": "4000", "filled_qty": "0", "limit_price": "0.89"}],
             markets=[m_fed],
             opportunities=[],
             crypto_snaps={},
@@ -174,19 +221,17 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             window_fills=20,
             state={},
             now_ts=self.now_ts,
-            profile=PROFILE_ALPHA_TRI_CORE,
+            profile=PROFILE_ALPHA_QUANT_MM,
         )
-        mm_buys = [a for a in acts_buy if a.reason == "mm_zero_fee_passive_bid"]
-        self.assertEqual(len(mm_buys), 1)
-        self.assertEqual(mm_buys[0].limit_price, "0.89")
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "mm1" and a.reason == "mm_reprice_1tick" for a in acts_reprice))
 
-        # 成交后自动挂严格 > best_bid 的零费被动止盈卖单
-        pos = {m_fed.yes.symbol: Position(m_fed.yes.symbol, 4000.0, "4000", 0.89, 3560.0, 0.89, 3560.0, 0.0)}
+        # 增量库存补挂卖单验证：已有 500 份卖单、总持仓增至 4000 份，应自动为剩余 3500 份补挂 0.91 零费卖单
+        pos = {m_fed.yes.symbol: Position(m_fed.yes.symbol, 4000.0, "4000", 0.90, 3600.0, 0.90, 3600.0, 0.0)}
         acts_sell = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=46_000.0,
             positions=pos,
-            open_orders=[],
+            open_orders=[{"id": "s1", "symbol": m_fed.yes.symbol, "side": "sell", "qty": "500", "filled_qty": "0", "limit_price": "0.91"}],
             markets=[m_fed],
             opportunities=[],
             crypto_snaps={},
@@ -194,11 +239,12 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             window_fills=20,
             state={},
             now_ts=self.now_ts,
-            profile=PROFILE_ALPHA_TRI_CORE,
+            profile=PROFILE_ALPHA_QUANT_MM,
         )
         mm_sells = [a for a in acts_sell if a.kind == "SELL_LIMIT" and a.symbol == m_fed.yes.symbol]
         self.assertEqual(len(mm_sells), 1)
-        self.assertEqual(mm_sells[0].limit_price, "0.9")
+        self.assertEqual(mm_sells[0].limit_price, "0.91")
+        self.assertAlmostEqual(mm_sells[0].qty, 3500.0, places=2)
 
     def test_toxic_disputed_and_wide_spread_excluded(self) -> None:
         """硬断言：争议芯片法案、模糊事件、宽点差与单日暴跌合约全部拦截。"""
@@ -257,12 +303,12 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
 
         m_ai = make_market("will-openai-have-the-best-ai-model-at-the-end-of-december-2026", "OpenAI best AI model?", 0.905, 0.912, 0.088, 0.095)
         opps = evaluate_opportunities([m_ai], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_TRI_CORE)
-        # 同价 0.912 严禁循环撤单重挂；若尚有补仓空间则仅追加第二笔被动买单，满仓时完全静默
+        # passive_only 模式下在卖一价 0.912 的遗留挂单必须撤除改挂被动买一+1 (0.906)；满仓被动单 0.906 时静默
         same_acts = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=90_000.0,
             positions={},
-            open_orders=[{"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "8000", "filled_qty": "0", "limit_price": "0.912"}],
+            open_orders=[{"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "8000", "filled_qty": "0", "limit_price": "0.906"}],
             markets=[m_ai],
             opportunities=opps,
             crypto_snaps={},
@@ -275,15 +321,15 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertFalse(any(a.kind == "CANCEL" for a in same_acts))
         self.assertEqual(len(same_acts), 1)
         self.assertEqual(same_acts[0].kind, "BUY_LIMIT")
-        self.assertEqual(same_acts[0].limit_price, "0.911")
+        self.assertEqual(same_acts[0].limit_price, "0.906")
 
         full_acts = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=90_000.0,
             positions={},
             open_orders=[
-                {"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "19700", "filled_qty": "0", "limit_price": "0.912"},
-                {"id": "o2", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "7700", "filled_qty": "0", "limit_price": "0.912"},
+                {"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "19700", "filled_qty": "0", "limit_price": "0.906"},
+                {"id": "o2", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "7900", "filled_qty": "0", "limit_price": "0.906"},
             ],
             markets=[m_ai],
             opportunities=opps,
