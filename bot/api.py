@@ -530,17 +530,45 @@ class ExternalDataClient:
         return snap
 
     def get_leaderboard_summary(self, own_handle: str = "") -> dict[str, Any]:
+        """双源真值榜单感知：Make.fun 扩大至前 100 名 + 直查 predicted.gg 前排实时 /window（消除 dev 滞后）。"""
         now = time.time()
-        if self._lb_cache and (now - self._lb_cache[0]) < 300.0:
+        if self._lb_cache and (now - self._lb_cache[0]) < 180.0:
             return self._lb_cache[1]
         try:
             doc = http_json(
-                f"https://make.fun/api/competitions/{COMPETITION_SLUG}/leaderboard?limit=30",
+                f"https://make.fun/api/competitions/{COMPETITION_SLUG}/leaderboard?limit=100",
                 timeout=15,
                 retries=1,
             )
             entries = doc.get("entries") or []
+
+            # 直查前 5 名 predicted.gg 真值（防 Make.fun dev 榜滞后 1-2 小时导致误判榜首）
+            live_top: list[dict[str, Any]] = []
+            for e in entries[:5]:
+                v = e.get("values") or {}
+                mf_mppm = float(v.get("mppm_gamma10") or 0.0)
+                mf_pnl = float(v.get("raw_profit_usd") or 0.0)
+                link = str(e.get("entry_link_url") or "")
+                p_handle = link.rstrip("/").split("/")[-1] if link else ""
+                live_pnl = mf_pnl
+                if p_handle:
+                    try:
+                        w = http_json(
+                            f"https://api.predicted.gg/v1/agents/{quote(p_handle, safe='')}/window"
+                            "?from=2026-12-26T23:47:00Z&to=2027-01-02T23:47:00Z&class=prediction",
+                            timeout=8,
+                            retries=0,
+                        )
+                        s = w.get("summary") or {}
+                        if s.get("end_equity") is not None:
+                            live_pnl = float(s["end_equity"]) - float(s.get("start_equity") or 100000.0)
+                    except Exception:
+                        pass
+                live_top.append({"handle": e.get("handle"), "predicted_handle": p_handle, "mppm": mf_mppm, "profit": round(live_pnl, 2)})
+
             def pick(idx: int) -> dict[str, Any]:
+                if idx < len(live_top):
+                    return live_top[idx]
                 if idx < len(entries):
                     v = entries[idx].get("values") or {}
                     return {
@@ -567,6 +595,7 @@ class ExternalDataClient:
                 "p25": pick(24),
                 "own_rank": own_rank,
                 "own_mppm": own_mppm,
+                "live_top_max_profit": max((x["profit"] for x in live_top), default=0.0),
             }
             self._lb_cache = (now, summary)
             return summary

@@ -156,9 +156,10 @@ class TestHardRiskAssertions(unittest.TestCase):
         self.assertTrue(any(a.kind == "SELL_MARKET" and a.symbol == m.no.symbol for a in acts))
 
     def test_passive_limit_strictly_below_ask_and_quantized(self) -> None:
-        """硬断言：被动买单严格低于 best_ask（保证 0 手续费）且对齐 price_increment。"""
+        """硬断言：被动买单紧贴问价下方 1 tick（保证 0 手续费且抢占买一）且对齐 price_increment。"""
         self.assertEqual(passive_buy_price(0.92, 0.94, "0.01", 0.955), "0.93")
-        self.assertEqual(passive_buy_price(0.867, 0.870, "0.001", 0.908), "0.868")
+        self.assertEqual(passive_buy_price(0.867, 0.870, "0.001", 0.908), "0.869")
+        self.assertEqual(passive_buy_price(0.905, 0.912, "0.001", 0.950), "0.911")
         self.assertEqual(passive_buy_price(0.992, 0.993, "0.001", 0.997), "0.992")
         self.assertIsNone(passive_buy_price(0.992, 0.993, "0.001", 0.990))
         # 验证吃单费公式与实测 0.05*p*(1-p) 一致
@@ -181,16 +182,17 @@ class TestHardRiskAssertions(unittest.TestCase):
         self.assertEqual(res["tagged_share"], 1.0)
 
     def test_avg_cost_stop_loss_and_early_take_profit_and_final_lock(self) -> None:
-        """硬断言：正确读取 avg_cost 执行 12% 止损、0.985 提前被动止盈与截稿前 10 分钟清空挂单。"""
+        """硬断言：防毛刺 2 周期确认止损、0.985 提前被动止盈、严禁同价撤挂及截稿清空挂单。"""
         m_drop = make_market("drop-evt", "Drop event?", 0.25, 0.26, 0.74, 0.75)
         m_tp = make_market("tp-evt", "Take profit event?", 0.011, 0.014, 0.986, 0.989)
         positions = {
-            # avg_cost=0.88 (cost_basis=4400.0)，当前 bid=0.74 跌超 12% -> 必须止损
+            # avg_cost=0.88 (cost_basis=4400.0)，当前 mid=0.745 跌超 12% -> 首周期仅计 1 次不误卖，第 2 周期确认止损
             m_drop.no.symbol: Position(m_drop.no.symbol, 5000.0, "5000", 0.88, 4400.0, 0.74, 3700.0, -700.0),
             # avg_cost=0.90，当前 bid=0.986 兑现 86% 收益 -> 触发零费被动止盈挂单
             m_tp.no.symbol: Position(m_tp.no.symbol, 5000.0, "5000", 0.90, 4500.0, 0.986, 4930.0, 430.0),
         }
-        acts = enforce_risk_caps_and_plan(
+        st: dict = {}
+        acts1 = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=90_000.0,
             positions=positions,
@@ -200,11 +202,65 @@ class TestHardRiskAssertions(unittest.TestCase):
             crypto_snaps={},
             regime="DEPLOY",
             window_fills=20,
-            state={},
+            state=st,
             now_ts=self.now_ts,
         )
-        self.assertTrue(any(a.kind == "SELL_MARKET" and a.symbol == m_drop.no.symbol for a in acts))
-        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_tp.no.symbol and float(a.limit_price) > 0.986 for a in acts))
+        # 第 1 个周期防薄盘口毛刺：不立即市价止损，但已挂出被动止盈
+        self.assertFalse(any(a.kind == "SELL_MARKET" and a.symbol == m_drop.no.symbol for a in acts1))
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_tp.no.symbol and float(a.limit_price) > 0.986 for a in acts1))
+        # 第 2 个周期持续跌破：确认触发市价止损
+        acts2 = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=90_000.0,
+            positions=positions,
+            open_orders=[],
+            markets=[m_drop, m_tp],
+            opportunities=[],
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state=st,
+            now_ts=self.now_ts + 60,
+        )
+        self.assertTrue(any(a.kind == "SELL_MARKET" and a.symbol == m_drop.no.symbol for a in acts2))
+
+        # 严禁同价位撤单重挂（修复 0.994 循环撤挂 Bug）
+        m_btc = make_market("btc-dip-35k", "Will Bitcoin dip to $35,000 by December 31, 2026?", 0.006, 0.007, 0.993, 0.994, desc="Binance 1 minute candle")
+        snaps = {"BTC": CryptoVolSnapshot(spot=49639.0, realized_vol_30d=0.84, implied_vol_atm=0.62)}
+        btc_opps = evaluate_opportunities([m_btc], snaps, self.now_ts, "DEPLOY")
+        same_px_acts = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=92_000.0,
+            positions={},
+            open_orders=[{"id": "ord_btc", "symbol": m_btc.no.symbol, "side": "buy", "qty": "8000", "filled_qty": "55", "limit_price": "0.994"}],
+            markets=[m_btc],
+            opportunities=btc_opps,
+            crypto_snaps=snaps,
+            regime="DEPLOY",
+            window_fills=7,
+            state={"first_quoted_at": {m_btc.no.symbol: self.now_ts - 1200}},
+            now_ts=self.now_ts,
+        )
+        self.assertEqual(same_px_acts, [], f"Must not cancel-replace at identical price 0.994, got {same_px_acts}")
+
+        # 高边际 Alpha 合约挂单超时 8 分钟后应自动升级至 best_ask 轻跨防踏空
+        m_ai = make_market("will-openai-have-the-best-ai-model-at-the-end-of-december-2026", "Will OpenAI have the best AI model at the end of December 2026?", 0.905, 0.912, 0.088, 0.095)
+        ai_opps = evaluate_opportunities([m_ai], {}, self.now_ts, "DEPLOY")
+        cross_acts = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=92_000.0,
+            positions={},
+            open_orders=[{"id": "ord_ai", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "8000", "filled_qty": "0", "limit_price": "0.911"}],
+            markets=[m_ai],
+            opportunities=ai_opps,
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={"first_quoted_at": {m_ai.yes.symbol: self.now_ts - 600}, "last_reprice_at": {m_ai.yes.symbol: self.now_ts - 200}},
+            now_ts=self.now_ts,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "ord_ai" for a in cross_acts))
+        self.assertTrue(any(a.kind == "BUY_LIMIT" and a.limit_price == "0.912" and a.reason == "alpha_timeout_smart_cross" for a in cross_acts))
 
         # FINAL_LOCK 模式必须撤销所有未成交挂单
         lock_acts = enforce_risk_caps_and_plan(

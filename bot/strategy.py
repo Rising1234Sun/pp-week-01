@@ -9,6 +9,9 @@ from typing import Any
 
 from .api import BinaryMarket, CryptoVolSnapshot, Position, SideBook
 from .config import (
+    ALPHA_CROSS_MAX_SPREAD,
+    ALPHA_CROSS_MIN_NET_EDGE,
+    ALPHA_CROSS_WAIT_SEC,
     ARB_MAX_COMBINED_COST,
     DAILY_DD_FREEZE_FRAC,
     DEFEND_DEPLOY_FRAC,
@@ -30,10 +33,12 @@ from .config import (
     MIN_ORDER_QTY,
     REPRICE_COOLDOWN_SEC,
     RESEARCH_ANCHORS,
+    STOP_LOSS_CONFIRM_TICKS,
     STOP_LOSS_DROP_FRAC,
     TOXIC_SLUGS,
     ULTRA_SAFE_CROSS_PRICE,
     ULTRA_SAFE_WAIT_SEC,
+    UTC_SPLIT_GUARD_MIN,
     WINDOW_END,
     classify_theme,
 )
@@ -100,13 +105,20 @@ def determine_regime(
     if day_ret <= DAILY_DD_FREEZE_FRAC:
         return "DD_FREEZE"
 
+    # UTC 00:00 切段防回撤守卫：当日已有显著浮盈 (>= +1.5%) 时，切段前 15 分钟暂缓新开中风险仓
+    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    if day_ret >= 0.015 and now_dt.hour == 23 and now_dt.minute >= (60 - UTC_SPLIT_GUARD_MIN):
+        return "DD_FREEZE"
+
     own_rank = lb_summary.get("own_rank")
     own_mppm = lb_summary.get("own_mppm") or 0.0
     p2_mppm = (lb_summary.get("p2") or {}).get("mppm") or 0.0
-    # 若已稳居全局第 1 且领先第二名 >= 15%，或进入最后 18 小时且大幅盈利，转入防守锁盈
-    if own_rank == 1 and own_mppm > max(1.5, p2_mppm * 1.15) and equity > 103_000.0:
+    top_profit = float(lb_summary.get("live_top_max_profit") or 0.0)
+    own_profit = equity - 100_000.0
+    # 严防滞后 dev 榜误锁：必须同时满足官方排名 #1 且实时净利显著领先真实榜首，才切入防守锁盈
+    if own_rank == 1 and own_mppm > max(2.0, p2_mppm * 1.15) and own_profit > max(4_000.0, top_profit * 1.10):
         return "DEFEND_LEAD"
-    if sec_left <= 18 * 3600 and equity > 102_500.0 and own_rank is not None and own_rank <= 3:
+    if sec_left <= 18 * 3600 and own_profit > 3_500.0 and own_rank is not None and own_rank <= 3:
         return "DEFEND_LEAD"
     return "DEPLOY"
 
@@ -361,19 +373,26 @@ def enforce_risk_caps_and_plan(
                 )
                 continue
 
-        # 2b. 突发基本面恶化止损：现价相对 avg_cost 跌超 12% 果断减仓防单日重创
-        if pos.avg_cost > 0.0 and sb.best_bid <= pos.avg_cost * (1.0 - STOP_LOSS_DROP_FRAC):
-            actions.append(
-                PlannedAction(
-                    kind="SELL_MARKET",
-                    symbol=sym,
-                    reason=f"stop_loss_avg_{pos.avg_cost:.3f}_bid_{sb.best_bid:.3f}",
-                    qty=pos.qty,
-                    est_price=sb.best_bid,
-                    exact_qty_text=pos.qty_text,
+        # 2b. 突发基本面恶化止损：防薄盘口毛刺，须连续 2 个轮询周期确认中间价跌破 avg_cost 12% 才执行市价止损
+        stop_strikes: dict[str, int] = state.setdefault("stop_strikes", {})
+        mid_px = 0.5 * (sb.best_bid + sb.best_ask)
+        if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - STOP_LOSS_DROP_FRAC):
+            stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
+            if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
+                stop_strikes[sym] = 0
+                actions.append(
+                    PlannedAction(
+                        kind="SELL_MARKET",
+                        symbol=sym,
+                        reason=f"stop_loss_confirmed_avg_{pos.avg_cost:.3f}_mid_{mid_px:.3f}",
+                        qty=pos.qty,
+                        est_price=sb.best_bid,
+                        exact_qty_text=pos.qty_text,
+                    )
                 )
-            )
-            continue
+                continue
+        else:
+            stop_strikes[sym] = 0
 
         # 2c. 策略 C3 提前收敛零费止盈轮动：中风险持仓(avg_cost < 0.95)已涨至 >=0.985 兑现 >=82% 收益
         if pos.avg_cost > 0.0 and pos.avg_cost < 0.95 and sb.best_bid >= EARLY_TAKE_PROFIT_BID:
@@ -514,39 +533,56 @@ def enforce_risk_caps_and_plan(
         if avail_cash < MIN_ORDER_NOTIONAL_USD or total_deployed >= max_deploy_usd - MIN_ORDER_NOTIONAL_USD:
             break
 
-        # 若该合约已有未撤买单，避免重复叠单，但检查极高确定性债券是否长时间未成需微跨
+        # 若该合约已有未撤买单，避免重复叠单；检查是否需要“防踏空超时轻跨”且严禁同价位撤单重挂
         existing_open = open_buy_orders_by_sym.get(opp.symbol, [])
         if existing_open:
             first_q = first_quoted_map.get(opp.symbol, now_ts)
             waited = now_ts - first_q
-            # 仅对极高确定性短债（ask >= 0.990，吃单费 <0.05%）在等待超时或需凑合规成交时允许撤单微跨
-            if (
+            cur_max_lp = max(float(o.get("limit_price") or 0.0) for o in existing_open)
+            q_ask = quantize_price(opp.best_ask, opp.price_increment, round_up=True)
+            q_ask_f = float(q_ask)
+            taker_f = taker_fee_per_share(q_ask_f)
+            net_cross_edge = opp.fair_prob - q_ask_f - taker_f
+
+            # 条件 1：极安全短债等待超时或凑合规成交（必须严格抬价 q_ask > cur_max_lp，杜绝同价位循环撤挂！）
+            allow_bond_cross = (
                 opp.best_ask >= ULTRA_SAFE_CROSS_PRICE
-                and (opp.fair_prob - opp.best_ask - taker_fee_per_share(opp.best_ask)) >= 0.0008
+                and net_cross_edge >= 0.0008
+                and q_ask_f > cur_max_lp + 1e-9
                 and (waited >= ULTRA_SAFE_WAIT_SEC or need_fast_compliance_fills)
-            ):
+            )
+            # 条件 2：高净边际 Alpha 合约贴问价排队超 8 分钟仍几乎未成 -> 切片轻跨一档防踏空/逆向选择
+            allow_alpha_cross = (
+                opp.risk_tier in ("alpha", "quant_crypto")
+                and waited >= ALPHA_CROSS_WAIT_SEC
+                and (opp.best_ask - opp.best_bid) <= ALPHA_CROSS_MAX_SPREAD + 1e-9
+                and net_cross_edge >= ALPHA_CROSS_MIN_NET_EDGE
+                and net_cross_edge >= 2.5 * taker_f
+                and q_ask_f > cur_max_lp + 1e-9
+                and (now_ts - reprice_ts_map.get(opp.symbol, 0.0)) >= REPRICE_COOLDOWN_SEC
+            )
+            if allow_bond_cross or allow_alpha_cross:
                 rem_total = sum(max(0.0, float(o.get("qty") or 0) - float(o.get("filled_qty") or 0)) for o in existing_open)
                 for o in existing_open:
                     if o.get("id"):
-                        actions.append(PlannedAction(kind="CANCEL", symbol=opp.symbol, reason="upgrade_ultra_safe_fill", order_id=str(o["id"])))
+                        actions.append(PlannedAction(kind="CANCEL", symbol=opp.symbol, reason="upgrade_smart_cross", order_id=str(o["id"])))
                 if rem_total >= MIN_ORDER_QTY:
-                    # 严格复核单笔 <=18%，并按 price_increment 精确量化限价
-                    q_ask = quantize_price(opp.best_ask, opp.price_increment, round_up=True)
-                    cap_qty = (equity * MAX_SINGLE_ORDER_FRAC) / float(q_ask)
+                    cap_qty = (equity * MAX_SINGLE_ORDER_FRAC) / q_ask_f
                     fill_qty = min(rem_total, cap_qty)
                     actions.append(
                         PlannedAction(
                             kind="BUY_LIMIT",
                             symbol=opp.symbol,
-                            reason="ultra_safe_low_fee_cross",
+                            reason="alpha_timeout_smart_cross" if allow_alpha_cross else "ultra_safe_low_fee_cross",
                             qty=fill_qty,
                             limit_price=q_ask,
-                            est_price=float(q_ask),
+                            est_price=q_ask_f,
                             theme=opp.theme,
                             slug=opp.slug,
                         )
                     )
                     first_quoted_map[opp.symbol] = now_ts
+                    reprice_ts_map[opp.symbol] = now_ts
             continue
 
         # 精确三重硬风控约束核算

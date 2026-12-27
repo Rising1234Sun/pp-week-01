@@ -41,11 +41,16 @@ ARB_MAX_COMBINED_COST = 0.992
 EARLY_TAKE_PROFIT_BID = 0.985     # 中风险持仓提前收敛至 0.985+ 时被动止盈轮动
 EARLY_TP_MIN_CAPTURE = 0.82       # 至少兑现 82% 初始理论收益
 STOP_LOSS_DROP_FRAC = 0.12        # 单持仓相对 avg_cost 跌超 12% 触发减仓止损
+STOP_LOSS_CONFIRM_TICKS = 2       # 防薄盘口毛刺：连续 2 个周期确认才触发止损
 DAILY_DD_FREEZE_FRAC = -0.018     # 当日浮亏达 -1.8% 冻结新增中风险仓位
 FINAL_LOCK_SEC = 600              # 截稿前 10 分钟清空未成交挂单并锁仓合规
 REPRICE_COOLDOWN_SEC = 90         # 单合约挂单改价冷却，防止刷单
 ULTRA_SAFE_CROSS_PRICE = 0.990    # 极高确定性合约（费率 <0.05%）在被动挂单久不成交时的微跨门槛
 ULTRA_SAFE_WAIT_SEC = 900         # 极高确定性合约等待 15 分钟未成再考虑微跨
+ALPHA_CROSS_WAIT_SEC = 480        # 高边际 Alpha 合约贴问价被动等待 8 分钟未成则启用小切片吃单防踏空
+ALPHA_CROSS_MIN_NET_EDGE = 0.015  # 允许超时轻跨的最低扣费后净优势 (1.5%)
+ALPHA_CROSS_MAX_SPREAD = 0.012    # 允许超时轻跨的最大盘口点差
+UTC_SPLIT_GUARD_MIN = 15          # UTC 00:00 切段前 15 分钟若当日已显著盈利则暂缓新开中风险仓
 
 # 经核查存在结算规则争议、主观裁决或高方差赌博风险的硬排除清单
 TOXIC_SLUGS: frozenset[str] = frozenset({
@@ -66,35 +71,24 @@ class AnchorSpec:
     risk_tier: str     # "alpha" | "bond"
 
 
-# 经 2026-12-27 外部事实与盘口核查后的赛期内核心候选锚点
+# 经 2026-12-27 外部事实与盘口核查后的赛期内核心候选锚点（V2 资金效率优化：砍掉 0.998 死钱，吃满高 Alpha 独立集群并留机动现金）
 # （加密货币价格门槛合约另由 pricing.py 实时 Black-Scholes / 障碍期权引擎动态定价）
 RESEARCH_ANCHORS: dict[str, AnchorSpec] = {
-    # 1. AI 榜单集群（上限 14% <= 15%）：LMArena 实盘 GPT-6.3 Astra 领先 +23~30 Elo，仅剩 4.2 天
-    "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.075, 1, "alpha"),
-    "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.965, 0.065, 2, "alpha"),
-    # 2. 伊朗停火集群（上限 15%）：Dec 28 仅剩 37 小时率先结算解锁现金复利
-    "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.075, 3, "alpha"),
-    "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.920, 0.045, 5, "alpha"),
-    "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.955, 0.030, 6, "alpha"),
-    # 3. 古巴非升级集群（严格总上限 15%，杜绝前排 70%-99% 单点爆仓风险）
-    "us-strike-on-cuba-by-december-31": AnchorSpec("NO", 0.910, 0.075, 4, "alpha"),
-    "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.955, 0.040, 7, "alpha"),
-    "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.968, 0.035, 8, "alpha"),
-    "cuba-leader-miguel-diaz-canel-in-us-custody-by-december-31": AnchorSpec("NO", 0.975, 0.030, 15, "alpha"),
-    "cuban-regime-falls-in-2026": AnchorSpec("NO", 0.988, 0.025, 18, "bond"),
-    # 4. 独立低相关短到期高确定性“折价债券”篮子（平滑 8 日 MPPM(γ=10) 收益曲线）
-    "russia-x-ukraine-ceasefire-by-december-31-2026": AnchorSpec("NO", 0.9965, 0.080, 9, "bond"),
-    "pete-hegseth-out-as-secretary-of-defense-by-december-31": AnchorSpec("NO", 0.9965, 0.075, 10, "bond"),
-    "clarity-act-signed-into-law-in-2026": AnchorSpec("NO", 0.9992, 0.075, 11, "bond"),
-    "jensen-huang-announced-resignation-or-removal-again-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.070, 12, "bond"),
-    "putin-out-before-2027-346": AnchorSpec("NO", 0.9992, 0.045, 13, "bond"),
-    "trump-out-as-president-before-2027": AnchorSpec("NO", 0.9992, 0.045, 14, "bond"),
-    "will-the-us-invade-iran-before-2027": AnchorSpec("NO", 0.9990, 0.040, 16, "bond"),
-    "xi-jinping-out-before-2027": AnchorSpec("NO", 0.9996, 0.030, 17, "bond"),
-    "will-variational-launch-a-token-by-december-31-2026-577-621": AnchorSpec("NO", 0.9994, 0.030, 19, "bond"),
-    "will-jesus-christ-return-before-2027": AnchorSpec("NO", 0.9999, 0.030, 20, "bond"),
-    "will-the-iranian-regime-fall-by-the-end-of-2026": AnchorSpec("NO", 0.9993, 0.030, 21, "bond"),
-    "strait-of-hormuz-traffic-returns-to-normal-by-december-31": AnchorSpec("NO", 0.9992, 0.030, 22, "bond"),
+    # 1. AI 榜单集群（吃满安全上限 15%）：LMArena 实盘 GPT-6.3 Astra 领先 +23~30 Elo，仅剩 4.2 天
+    "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.080, 1, "alpha"),
+    "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.965, 0.070, 2, "alpha"),
+    # 2. 伊朗停火集群（吃满安全上限 15%）：Dec 28 仅剩 36 小时率先结算解锁现金，随后自动二次复利补满 Dec 31 两腿
+    "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.080, 3, "alpha"),
+    "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.920, 0.075, 5, "alpha"),
+    "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.955, 0.075, 6, "alpha"),
+    # 3. 古巴非升级集群（严格总上限 15%，集中配置最高收益前两腿，杜绝前排 70%-99% 单点爆仓）
+    "us-strike-on-cuba-by-december-31": AnchorSpec("NO", 0.910, 0.080, 4, "alpha"),
+    "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.955, 0.070, 7, "alpha"),
+    # 4. 高年化独立短到期精品债券（仅保留年化 >= 38% 标的，不再向 0.998 低收益死钱锁仓，保留约 16% 机动现金狙击 Wave-2/加密新合约）
+    "russia-x-ukraine-ceasefire-by-december-31-2026": AnchorSpec("NO", 0.9965, 0.080, 8, "bond"),
+    "pete-hegseth-out-as-secretary-of-defense-by-december-31": AnchorSpec("NO", 0.9965, 0.075, 9, "bond"),
+    "clarity-act-signed-into-law-in-2026": AnchorSpec("NO", 0.9992, 0.075, 10, "bond"),
+    "jensen-huang-announced-resignation-or-removal-again-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.070, 11, "bond"),
 }
 
 

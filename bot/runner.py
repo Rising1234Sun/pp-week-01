@@ -84,10 +84,21 @@ def run_cycle(
     if equity <= 0.0:
         raise RuntimeError("Account equity invalid or zero")
 
+    window = client.get_window() if client.handle else {}
+    gates = window.get("gates") or {}
+    window_fills = int(gates.get("window_fills") or 0)
+    out_of_class = int(gates.get("out_of_class_fills") or 0)
+
+    # 优先从 predicted.gg 官方当日 split 同步精确 open_equity，防重启或切段漂移
+    splits = window.get("splits") or []
     day_open_map = state.setdefault("day_open", {})
-    if day_key not in day_open_map:
-        day_open_map[day_key] = equity
-    day_open_equity = float(day_open_map[day_key])
+    if splits and isinstance(splits[-1], dict) and splits[-1].get("open_equity"):
+        day_open_equity = float(splits[-1]["open_equity"])
+        day_open_map[day_key] = day_open_equity
+    else:
+        if day_key not in day_open_map:
+            day_open_map[day_key] = equity
+        day_open_equity = float(day_open_map[day_key])
 
     positions = client.get_positions()
     all_orders = client.get_all_orders_paginated()
@@ -96,11 +107,6 @@ def run_cycle(
         if o.get("asset_class") == "prediction" and o.get("status") in ("accepted", "partially_filled")
     ]
     comp = check_paginated_compliance(all_orders, commit8)
-
-    window = client.get_window() if client.handle else {}
-    gates = window.get("gates") or {}
-    window_fills = int(gates.get("window_fills") or 0)
-    out_of_class = int(gates.get("out_of_class_fills") or 0)
 
     instruments = client.get_open_instruments()
     markets = poly.fetch_enriched_markets(instruments)

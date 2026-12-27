@@ -164,7 +164,7 @@ def quantize_price(price: float, tick: str | float, round_up: bool = False) -> s
 
 
 def passive_buy_price(best_bid: float, best_ask: float, tick: str | float, max_price: float) -> str | None:
-    """计算严格低于 best_ask 且不低于 best_bid 的零手续费被动限价买单价格。"""
+    """计算紧贴问价下方（best_ask - 1 tick）的零手续费被动限价买单价格，最大化成交率且杜绝踏空。"""
     d_tick = Decimal(str(tick))
     d_bid = Decimal(str(best_bid))
     d_ask = Decimal(str(best_ask))
@@ -172,12 +172,9 @@ def passive_buy_price(best_bid: float, best_ask: float, tick: str | float, max_p
     # 若市场买一价已高于我方合理买价上限，直接放弃，不挂无成交希望的远端死单
     if d_max < d_bid:
         return None
-    # 若点差 >= 2 tick，优先挂 best_bid + 1 tick 抢占队列第一档；否则挂 best_bid
-    candidate = d_bid + d_tick if (d_ask - d_bid) >= (d_tick * 2) else d_bid
-    # 绝不能 >= best_ask（否则变吃单扣 5%*p*(1-p) 手续费）
+    # 紧贴 best_ask 下方 1 tick 抢占全盘买一最优先队列（仍严格 < best_ask 享 0% Maker 手续费）
     strict_cap = min(d_ask - d_tick, d_max)
-    if candidate > strict_cap:
-        candidate = strict_cap
+    candidate = max(d_bid, strict_cap) if strict_cap >= d_bid else strict_cap
     q = (candidate / d_tick).to_integral_value(rounding=ROUND_DOWN) * d_tick
     if q < d_bid or q < d_tick or q >= d_ask or q > d_max:
         return None
