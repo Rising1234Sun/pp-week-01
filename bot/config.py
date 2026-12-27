@@ -96,29 +96,29 @@ class StrategyProfile:
     recycle_legacy: bool
 
 
-# 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI(45%) + 伊朗(45%) + 零费做市/Wave-2(10%)
-# 若古巴突发黑天鹅前 5 全爆仓，本号零伤直接夺冠；古巴无事也可借 12/31 提前结算 + 1/1-2 二轮复利冲前三
+# 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI(25%-45%) + 伊朗(50%) + 零费做市/Wave-2(8%)
+# 若古巴突发黑天鹅前 5 全爆仓，本号零伤直接夺冠；OpenAI 轮换下架时自动由 Google NO 顶满 25% 承接 AI 仓位
 PROFILE_ALPHA_NO_CUBA = StrategyProfile(
     name="alpha_no_cuba",
     max_single_event_frac=0.25,
-    max_cluster_frac=0.45,
+    max_cluster_frac=0.52,
     max_total_deploy_frac=0.96,
     excluded_themes=frozenset({"CUBA"}),
     mm_budget_frac=0.08,
     recycle_legacy=True,
     anchors={
-        # AI 榜单集群（45%）：LMArena GPT-6.3 Astra 领先 +23~30 Elo，12/31 17:00Z 率先结算
+        # AI 榜单集群（45%上限）：LMArena GPT-6.3 Astra 领先 +23~30 Elo，12/31 17:00Z 率先结算
         "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.25, 1, "alpha"),
-        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.965, 0.20, 2, "alpha"),
-        # 伊朗停火集群（45%）：Dec 28 先结解锁复利，Dec 31 20:29Z 全部落袋进入 48h Wave-2
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.25, 2, "alpha"),
+        # 伊朗停火集群（52%上限）：Dec 28 明日率先结算释放现金，Dec 31 20:29Z 全部落袋进入 48h Wave-2
         "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.25, 3, "alpha"),
-        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.960, 0.12, 4, "alpha"),
-        "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.08, 5, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.20, 4, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.07, 5, "alpha"),
     },
 )
 
 # 轨道 B（冲锋二号 alderline-desk）：三核不相关重仓（伊朗35% + 古巴32% + AI25%）+ 零费做市(8%) + 54h Wave-2 复利
-# 波动率仅单押古巴的 58%，享有 γ=10 平滑度红利 + 二轮复利冲 +$16k~$22k 正面硬刚 #1
+# OpenAI 轮换下架时自动由 Google NO 承接 25% AI 仓位（AI 集群封顶 36%），消除资金闲置
 PROFILE_ALPHA_TRI_CORE = StrategyProfile(
     name="alpha_tri_core",
     max_single_event_frac=0.25,
@@ -131,8 +131,9 @@ PROFILE_ALPHA_TRI_CORE = StrategyProfile(
         "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.25, 1, "alpha"),
         "us-strike-on-cuba-by-december-31": AnchorSpec("NO", 0.915, 0.25, 2, "alpha"),
         "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.25, 3, "alpha"),
-        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.960, 0.10, 4, "alpha"),
-        "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.960, 0.07, 5, "alpha"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.25, 4, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.11, 5, "alpha"),
+        "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.960, 0.07, 6, "alpha"),
     },
 )
 
