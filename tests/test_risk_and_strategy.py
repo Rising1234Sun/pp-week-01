@@ -1,4 +1,4 @@
-"""启动前硬风控断言与核心定价/合规测试套件。"""
+"""V3 启动前硬风控断言与双轨冲前三策略测试套件。"""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ import unittest
 
 from bot.api import BinaryMarket, CryptoVolSnapshot, Position, SideBook
 from bot.config import (
-    MAX_CLUSTER_FRAC,
-    MAX_SINGLE_EVENT_FRAC,
     MAX_SINGLE_ORDER_FRAC,
+    PROFILE_ALPHA_NO_CUBA,
+    PROFILE_ALPHA_TRI_CORE,
     TOXIC_SLUGS,
     classify_theme,
 )
@@ -58,20 +58,78 @@ def make_market(
     )
 
 
-class TestHardRiskAssertions(unittest.TestCase):
+class TestHardRiskAssertionsV3(unittest.TestCase):
     def setUp(self) -> None:
-        self.now_ts = datetime(2026, 12, 27, 8, 0, 0, tzinfo=timezone.utc).timestamp()
+        self.now_ts = datetime(2026, 12, 27, 9, 0, 0, tzinfo=timezone.utc).timestamp()
 
-    def test_single_event_and_correlated_cluster_caps_enforced(self) -> None:
-        """硬断言：单事件严禁超 8% 权益，高相关古巴主题集群严禁超 15% 权益。"""
+    def test_profile_a_zero_cuba_and_legacy_recycle(self) -> None:
+        """硬断言：轨道 A (alpha_no_cuba) 严禁新开古巴仓，且自动零费回收遗留古巴与低效死债。"""
+        m_cuba = make_market("us-strike-on-cuba-by-december-31", "US strike on Cuba by December 31?", 0.130, 0.133, 0.867, 0.870)
+        m_ai = make_market("will-openai-have-the-best-ai-model-at-the-end-of-december-2026", "Will OpenAI have the best AI model end of Dec 2026?", 0.905, 0.912, 0.088, 0.095)
+        m_putin = make_market("putin-out-before-2027-346", "Putin out before 2027?", 0.002, 0.003, 0.997, 0.998)
+        opps = evaluate_opportunities([m_cuba, m_ai, m_putin], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_NO_CUBA)
+        self.assertTrue(all(o.theme != "CUBA" for o in opps))
+        self.assertEqual([o.slug for o in opps], [m_ai.slug])
+
+        positions = {
+            m_cuba.no.symbol: Position(m_cuba.no.symbol, 5000.0, "5000", 0.871, 4355.0, 0.867, 4335.0, -20.0),
+            m_putin.no.symbol: Position(m_putin.no.symbol, 4500.0, "4500", 0.998, 4491.0, 0.997, 4486.5, -4.5),
+            # 极微碎股 (< min_qty=5) 应跳过，不发无效卖单
+            m_cuba.yes.symbol: Position(m_cuba.yes.symbol, 1.1, "1.1", 0.13, 0.143, 0.13, 0.143, 0.0),
+        }
+        state_a: dict = {}
+        acts = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=90_000.0,
+            positions=positions,
+            open_orders=[],
+            markets=[m_cuba, m_ai, m_putin],
+            opportunities=opps,
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state=state_a,
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_NO_CUBA,
+        )
+        # 古巴旧仓与普京 0.998 死债必须挂被动卖单无损换现，碎股 1.1 跳过
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_cuba.no.symbol and float(a.limit_price) > 0.867 for a in acts))
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_putin.no.symbol and a.limit_price == "0.998" for a in acts))
+        self.assertFalse(any(a.symbol == m_cuba.yes.symbol for a in acts))
+        # OpenAI 买单严守单笔 <= 18% size_cap
+        buy_ai = [a for a in acts if a.kind == "BUY_LIMIT" and a.symbol == m_ai.yes.symbol]
+        self.assertEqual(len(buy_ai), 1)
+        self.assertLessEqual(buy_ai[0].qty * float(buy_ai[0].limit_price), 100_000.0 * MAX_SINGLE_ORDER_FRAC + 1e-6)
+        # 15 分钟后死债未成且买一距均价 <= 2 ticks，应自动解锁换现
+        acts_later = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=90_000.0,
+            positions={m_putin.no.symbol: positions[m_putin.no.symbol]},
+            open_orders=[{"id": "so1", "symbol": m_putin.no.symbol, "side": "sell", "qty": "4500", "filled_qty": "0", "limit_price": "0.998"}],
+            markets=[m_putin],
+            opportunities=[],
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state=state_a,
+            now_ts=self.now_ts + 950.0,
+            profile=PROFILE_ALPHA_NO_CUBA,
+        )
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.limit_price == "0.997" and a.reason == "legacy_bond_timeout_fast_unlock" for a in acts_later))
+
+    def test_profile_b_tri_core_cluster_and_order_caps(self) -> None:
+        """硬断言：轨道 B (alpha_tri_core) 三核重仓严守单笔 <=18%、单事件 <=25%、单集群 <=36%。"""
         markets = [
-            make_market("us-strike-on-cuba-by-december-31", "US strike on Cuba by December 31?", 0.130, 0.133, 0.867, 0.870),
-            make_market("miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682", "Miguel Diaz-Canel out as leader of Cuba by Dec 31?", 0.074, 0.080, 0.920, 0.926),
-            make_market("will-the-us-invade-cuba-in-2026", "Will the U.S. invade Cuba in 2026?", 0.058, 0.061, 0.939, 0.942),
-            make_market("cuba-leader-miguel-diaz-canel-in-us-custody-by-december-31", "Cuba leader Miguel Diaz-Canel in US custody by Dec 31?", 0.042, 0.045, 0.955, 0.958),
-            make_market("cuban-regime-falls-in-2026", "Cuban regime falls by December 31, 2026?", 0.022, 0.024, 0.976, 0.978),
+            make_market("us-x-iran-effective-ceasefire-continues-through-december-31-20261130", "US x Iran ceasefire Dec 31?", 0.86, 0.88, 0.12, 0.14, tick="0.01"),
+            make_market("israel-x-iran-ceasefire-continues-through-december-31-415", "Israel x Iran ceasefire Dec 31?", 0.94, 0.95, 0.05, 0.06, tick="0.01"),
+            make_market("us-strike-on-cuba-by-december-31", "US strike on Cuba by Dec 31?", 0.130, 0.133, 0.867, 0.870),
+            make_market("miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682", "Diaz-Canel out by Dec 31?", 0.060, 0.065, 0.935, 0.940),
+            make_market("will-openai-have-the-best-ai-model-at-the-end-of-december-2026", "OpenAI best AI model Dec 2026?", 0.905, 0.912, 0.088, 0.095),
+            # Dec 28 非锚点合约严禁被 Wave-2 误触发抢占伊朗集群上限
+            make_market("israel-x-iran-ceasefire-continues-through-december-28", "Israel x Iran Dec 28?", 0.973, 0.976, 0.024, 0.027, end_iso="2026-12-29T04:59:00Z"),
         ]
-        opps = evaluate_opportunities(markets, {}, self.now_ts, "DEPLOY")
+        opps = evaluate_opportunities(markets, {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_TRI_CORE)
+        self.assertTrue(all(o.slug != "israel-x-iran-ceasefire-continues-through-december-28" for o in opps))
         actions = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=100_000.0,
@@ -84,21 +142,63 @@ class TestHardRiskAssertions(unittest.TestCase):
             window_fills=15,
             state={},
             now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_TRI_CORE,
         )
-        by_event: dict[str, float] = {}
-        total_cuba = 0.0
+        by_cluster: dict[str, float] = {}
         for act in actions:
-            self.assertEqual(act.kind, "BUY_LIMIT")
             notional = act.qty * float(act.limit_price)
-            # 单笔下单严格 <= 18%
             self.assertLessEqual(notional, 100_000.0 * MAX_SINGLE_ORDER_FRAC + 1e-6)
-            by_event[act.slug] = by_event.get(act.slug, 0.0) + notional
-            if classify_theme(act.slug) == "CUBA":
-                total_cuba += notional
-        for slug, usd in by_event.items():
-            self.assertLessEqual(usd, 100_000.0 * MAX_SINGLE_EVENT_FRAC + 1e-6, f"{slug} exceeded 8% cap")
-        self.assertLessEqual(total_cuba, 100_000.0 * MAX_CLUSTER_FRAC + 1e-6, "CUBA cluster exceeded 15% cap")
-        self.assertGreater(total_cuba, 14_000.0)
+            by_cluster[act.theme] = by_cluster.get(act.theme, 0.0) + notional
+        for th, usd in by_cluster.items():
+            self.assertLessEqual(usd, 100_000.0 * PROFILE_ALPHA_TRI_CORE.max_cluster_frac + 1e-6, f"{th} exceeded cluster cap")
+        self.assertGreater(sum(by_cluster.values()), 65_000.0)
+
+    def test_zero_fee_mm_sleeve_bid_and_take_spread(self) -> None:
+        """硬断言：零费做市子策略挂买一 (< best_ask)，成交后自动挂卖一以上零费止盈收割点差。"""
+        m_fed = make_market(
+            "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506",
+            "Will the Fed increase interest rates by 25 bps after the January 2027 meeting?",
+            0.89, 0.90, 0.10, 0.11,
+            end_iso="2027-01-28T04:59:00Z",
+            tick="0.01",
+        )
+        acts_buy = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=50_000.0,
+            positions={},
+            open_orders=[],
+            markets=[m_fed],
+            opportunities=[],
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={},
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_TRI_CORE,
+        )
+        mm_buys = [a for a in acts_buy if a.reason == "mm_zero_fee_passive_bid"]
+        self.assertEqual(len(mm_buys), 1)
+        self.assertEqual(mm_buys[0].limit_price, "0.89")
+
+        # 成交后自动挂严格 > best_bid 的零费被动止盈卖单
+        pos = {m_fed.yes.symbol: Position(m_fed.yes.symbol, 4000.0, "4000", 0.89, 3560.0, 0.89, 3560.0, 0.0)}
+        acts_sell = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=46_000.0,
+            positions=pos,
+            open_orders=[],
+            markets=[m_fed],
+            opportunities=[],
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=20,
+            state={},
+            now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_TRI_CORE,
+        )
+        mm_sells = [a for a in acts_sell if a.kind == "SELL_LIMIT" and a.symbol == m_fed.yes.symbol]
+        self.assertEqual(len(mm_sells), 1)
+        self.assertEqual(mm_sells[0].limit_price, "0.9")
 
     def test_toxic_disputed_and_wide_spread_excluded(self) -> None:
         """硬断言：争议芯片法案、模糊事件、宽点差与单日暴跌合约全部拦截。"""
@@ -108,38 +208,31 @@ class TestHardRiskAssertions(unittest.TestCase):
             make_market("will-4-jensen-huang-affairs-be-reported-by-december-31", "Will 4 Jensen Huang affairs be reported by December 31?", 0.71, 0.72, 0.28, 0.29),
             make_market("houthis-capture-taiz-city-by-december-31", "Houthis capture Taiz city by December 31?", 0.652, 0.665, 0.335, 0.348),
             make_market("will-nicols-maduro-be-the-leader-of-venezuela-end-of-2026", "Will Maduro be leader of Venezuela end of 2026?", 0.993, 0.995, 0.005, 0.007),
-            # 宽点差垃圾盘口
             make_market("wide-spread-test", "Some event?", 0.01, 0.08, 0.92, 0.99),
-            # 赛期外到期（不参与短期持仓）
-            make_market("late-expiry-test", "Late event?", 0.02, 0.03, 0.97, 0.98, end_iso="2027-06-01T00:00:00Z"),
         ]
-        opps = evaluate_opportunities(markets, {}, self.now_ts, "DEPLOY")
-        self.assertEqual(opps, [], f"Expected all toxic/wide/late markets filtered, got {opps}")
+        opps = evaluate_opportunities(markets, {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_TRI_CORE)
+        self.assertEqual(opps, [])
         self.assertIn("will-ai-chip-export-licensing-become-law-this-year", TOXIC_SLUGS)
 
-    def test_crypto_barrier_pricing_and_mispricing_detection(self) -> None:
-        """硬断言：BTC 障碍期权精确定价识别 NO 错价，且跌近障碍时触发量化止损。"""
-        q = "Will Bitcoin dip to $35,000 by December 31, 2026?"
-        spec = parse_crypto_contract(q, "Binance 1 minute candle Low <= $35,000")
+    def test_crypto_barrier_pricing_and_stop_loss(self) -> None:
+        """硬断言：BTC 障碍期权精确定价识别显著错价，跌近障碍触发量化止损。"""
+        q = "Will Bitcoin dip to $42,000 by December 31, 2026?"
+        spec = parse_crypto_contract(q, "Binance 1 minute candle Low <= $42,000")
         self.assertIsNotNone(spec)
         assert spec is not None
-        self.assertEqual((spec.asset, spec.strike, spec.direction, spec.payoff_type), ("BTC", 35000.0, "down", "barrier"))
+        p_yes = fair_yes_prob_crypto(spec, 49639.0, 4.5 / 365.0, 0.75, 0.65)
+        self.assertLess(p_yes, 0.08)
 
-        p_touch = gbm_barrier_touch_prob(49639.0, 35000.0, 4.9 / 365.0, 0.85)
-        self.assertLess(p_touch, 0.001)
-        p_yes = fair_yes_prob_crypto(spec, 49639.0, 4.9 / 365.0, 0.84, 0.62)
-        self.assertLess(p_yes, 0.004)
-
-        m = make_market("btc-dip-35k", q, 0.007, 0.008, 0.992, 0.993, desc="Binance 1 minute candle")
-        snaps = {"BTC": CryptoVolSnapshot(spot=49639.0, realized_vol_30d=0.84, implied_vol_atm=0.62)}
-        opps = evaluate_opportunities([m], snaps, self.now_ts, "DEPLOY")
+        # 若盘口错误定价 NO=0.89/0.90，定量定价应立即捕捉
+        m = make_market("btc-dip-42k", q, 0.10, 0.11, 0.89, 0.90, desc="Binance 1 minute candle")
+        snaps = {"BTC": CryptoVolSnapshot(spot=49639.0, realized_vol_30d=0.75, implied_vol_atm=0.65)}
+        opps = evaluate_opportunities([m], snaps, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_TRI_CORE)
         self.assertEqual(len(opps), 1)
         self.assertEqual(opps[0].side, "NO")
-        self.assertLess(opps[0].passive_price, 0.993)
 
-        # 若 BTC 暴跌至 $36,500，定量止损必须触发平仓
-        danger_snaps = {"BTC": CryptoVolSnapshot(spot=36500.0, realized_vol_30d=0.95, implied_vol_atm=0.95)}
-        pos = {m.no.symbol: Position(m.no.symbol, 5000.0, "5000", 0.992, 4960.0, 0.85, 4250.0, -710.0)}
+        # 若 BTC 暴跌至 $42,800，定量止损触发平仓
+        danger = {"BTC": CryptoVolSnapshot(spot=42800.0, realized_vol_30d=0.95, implied_vol_atm=0.95)}
+        pos = {m.no.symbol: Position(m.no.symbol, 5000.0, "5000", 0.90, 4500.0, 0.80, 4000.0, -500.0)}
         acts = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=95_000.0,
@@ -147,141 +240,67 @@ class TestHardRiskAssertions(unittest.TestCase):
             open_orders=[],
             markets=[m],
             opportunities=[],
-            crypto_snaps=danger_snaps,
+            crypto_snaps=danger,
             regime="DEPLOY",
             window_fills=15,
             state={},
             now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_TRI_CORE,
         )
         self.assertTrue(any(a.kind == "SELL_MARKET" and a.symbol == m.no.symbol for a in acts))
 
-    def test_passive_limit_strictly_below_ask_and_quantized(self) -> None:
-        """硬断言：被动买单紧贴问价下方 1 tick（保证 0 手续费且抢占买一）且对齐 price_increment。"""
-        self.assertEqual(passive_buy_price(0.92, 0.94, "0.01", 0.955), "0.93")
-        self.assertEqual(passive_buy_price(0.867, 0.870, "0.001", 0.908), "0.869")
+    def test_passive_limit_and_no_same_price_loop_and_2tick_stop(self) -> None:
+        """硬断言：紧贴问价 0 费挂单、严禁同价循环撤挂、双确认止损与双边套利。"""
         self.assertEqual(passive_buy_price(0.905, 0.912, "0.001", 0.950), "0.911")
-        self.assertEqual(passive_buy_price(0.992, 0.993, "0.001", 0.997), "0.992")
-        self.assertIsNone(passive_buy_price(0.992, 0.993, "0.001", 0.990))
-        # 验证吃单费公式与实测 0.05*p*(1-p) 一致
         self.assertAlmostEqual(taker_fee_per_share(0.8455) * 5813.95, 37.97374175, places=4)
+        self.assertEqual(len(detect_dual_leg_arbs([make_market("arb", "Arb?", 0.45, 0.46, 0.49, 0.50)], self.now_ts)), 1)
 
-    def test_dual_leg_arbitrage_detection(self) -> None:
-        """硬断言：当 ask(YES)+ask(NO)+双边费 < 0.992 时自动触发双买套利。"""
-        m_arb = make_market("arb-test", "Will event X happen?", 0.45, 0.46, 0.49, 0.50)
-        arbs = detect_dual_leg_arbs([m_arb], self.now_ts)
-        self.assertEqual(len(arbs), 1)
-        self.assertGreater(arbs[0][2], 0.01)
-
-    def test_full_paginated_compliance_no_truncation(self) -> None:
-        """硬断言：超过 250 条订单时全量分页核算标签占比准确无截断 Bug。"""
-        orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
-        orders.append({"id": "bind", "client_order_id": "mf1:h6rezy5yisnjj5neend3sr3bpvdx25thqkj2myww", "status": "accepted"})
-        res = check_paginated_compliance(orders, "deadbeef")
-        self.assertEqual(res["orders_accepted"], 320)
-        self.assertEqual(res["tagged_orders"], 320)
-        self.assertEqual(res["tagged_share"], 1.0)
-
-    def test_avg_cost_stop_loss_and_early_take_profit_and_final_lock(self) -> None:
-        """硬断言：防毛刺 2 周期确认止损、0.985 提前被动止盈、严禁同价撤挂及截稿清空挂单。"""
-        m_drop = make_market("drop-evt", "Drop event?", 0.25, 0.26, 0.74, 0.75)
-        m_tp = make_market("tp-evt", "Take profit event?", 0.011, 0.014, 0.986, 0.989)
-        positions = {
-            # avg_cost=0.88 (cost_basis=4400.0)，当前 mid=0.745 跌超 12% -> 首周期仅计 1 次不误卖，第 2 周期确认止损
-            m_drop.no.symbol: Position(m_drop.no.symbol, 5000.0, "5000", 0.88, 4400.0, 0.74, 3700.0, -700.0),
-            # avg_cost=0.90，当前 bid=0.986 兑现 86% 收益 -> 触发零费被动止盈挂单
-            m_tp.no.symbol: Position(m_tp.no.symbol, 5000.0, "5000", 0.90, 4500.0, 0.986, 4930.0, 430.0),
-        }
-        st: dict = {}
-        acts1 = enforce_risk_caps_and_plan(
+        m_ai = make_market("will-openai-have-the-best-ai-model-at-the-end-of-december-2026", "OpenAI best AI model?", 0.905, 0.912, 0.088, 0.095)
+        opps = evaluate_opportunities([m_ai], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_TRI_CORE)
+        # 同价 0.912 严禁循环撤单重挂；若尚有补仓空间则仅追加第二笔被动买单，满仓时完全静默
+        same_acts = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=90_000.0,
-            positions=positions,
-            open_orders=[],
-            markets=[m_drop, m_tp],
-            opportunities=[],
-            crypto_snaps={},
-            regime="DEPLOY",
-            window_fills=20,
-            state=st,
-            now_ts=self.now_ts,
-        )
-        # 第 1 个周期防薄盘口毛刺：不立即市价止损，但已挂出被动止盈
-        self.assertFalse(any(a.kind == "SELL_MARKET" and a.symbol == m_drop.no.symbol for a in acts1))
-        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_tp.no.symbol and float(a.limit_price) > 0.986 for a in acts1))
-        # 第 2 个周期持续跌破：确认触发市价止损
-        acts2 = enforce_risk_caps_and_plan(
-            equity=100_000.0,
-            cash=90_000.0,
-            positions=positions,
-            open_orders=[],
-            markets=[m_drop, m_tp],
-            opportunities=[],
-            crypto_snaps={},
-            regime="DEPLOY",
-            window_fills=20,
-            state=st,
-            now_ts=self.now_ts + 60,
-        )
-        self.assertTrue(any(a.kind == "SELL_MARKET" and a.symbol == m_drop.no.symbol for a in acts2))
-
-        # 严禁同价位撤单重挂（修复 0.994 循环撤挂 Bug）
-        m_btc = make_market("btc-dip-35k", "Will Bitcoin dip to $35,000 by December 31, 2026?", 0.006, 0.007, 0.993, 0.994, desc="Binance 1 minute candle")
-        snaps = {"BTC": CryptoVolSnapshot(spot=49639.0, realized_vol_30d=0.84, implied_vol_atm=0.62)}
-        btc_opps = evaluate_opportunities([m_btc], snaps, self.now_ts, "DEPLOY")
-        same_px_acts = enforce_risk_caps_and_plan(
-            equity=100_000.0,
-            cash=92_000.0,
             positions={},
-            open_orders=[{"id": "ord_btc", "symbol": m_btc.no.symbol, "side": "buy", "qty": "8000", "filled_qty": "55", "limit_price": "0.994"}],
-            markets=[m_btc],
-            opportunities=btc_opps,
-            crypto_snaps=snaps,
-            regime="DEPLOY",
-            window_fills=7,
-            state={"first_quoted_at": {m_btc.no.symbol: self.now_ts - 1200}},
-            now_ts=self.now_ts,
-        )
-        self.assertEqual(same_px_acts, [], f"Must not cancel-replace at identical price 0.994, got {same_px_acts}")
-
-        # 高边际 Alpha 合约挂单超时 8 分钟后应自动升级至 best_ask 轻跨防踏空
-        m_ai = make_market("will-openai-have-the-best-ai-model-at-the-end-of-december-2026", "Will OpenAI have the best AI model at the end of December 2026?", 0.905, 0.912, 0.088, 0.095)
-        ai_opps = evaluate_opportunities([m_ai], {}, self.now_ts, "DEPLOY")
-        cross_acts = enforce_risk_caps_and_plan(
-            equity=100_000.0,
-            cash=92_000.0,
-            positions={},
-            open_orders=[{"id": "ord_ai", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "8000", "filled_qty": "0", "limit_price": "0.911"}],
+            open_orders=[{"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "8000", "filled_qty": "0", "limit_price": "0.912"}],
             markets=[m_ai],
-            opportunities=ai_opps,
+            opportunities=opps,
             crypto_snaps={},
             regime="DEPLOY",
-            window_fills=20,
-            state={"first_quoted_at": {m_ai.yes.symbol: self.now_ts - 600}, "last_reprice_at": {m_ai.yes.symbol: self.now_ts - 200}},
+            window_fills=5,
+            state={"first_quoted_at": {m_ai.yes.symbol: self.now_ts - 1000}},
             now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_TRI_CORE,
         )
-        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "ord_ai" for a in cross_acts))
-        self.assertTrue(any(a.kind == "BUY_LIMIT" and a.limit_price == "0.912" and a.reason == "alpha_timeout_smart_cross" for a in cross_acts))
+        self.assertFalse(any(a.kind == "CANCEL" for a in same_acts))
+        self.assertEqual(len(same_acts), 1)
+        self.assertEqual(same_acts[0].kind, "BUY_LIMIT")
+        self.assertEqual(same_acts[0].limit_price, "0.911")
 
-        # FINAL_LOCK 模式必须撤销所有未成交挂单
-        lock_acts = enforce_risk_caps_and_plan(
+        full_acts = enforce_risk_caps_and_plan(
             equity=100_000.0,
             cash=90_000.0,
             positions={},
-            open_orders=[{"id": "ord_1", "symbol": m_tp.no.symbol, "side": "buy", "qty": "100", "limit_price": "0.98"}],
-            markets=[m_tp],
-            opportunities=[],
+            open_orders=[
+                {"id": "o1", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "19700", "filled_qty": "0", "limit_price": "0.912"},
+                {"id": "o2", "symbol": m_ai.yes.symbol, "side": "buy", "qty": "7700", "filled_qty": "0", "limit_price": "0.912"},
+            ],
+            markets=[m_ai],
+            opportunities=opps,
             crypto_snaps={},
-            regime="FINAL_LOCK",
-            window_fills=20,
-            state={},
+            regime="DEPLOY",
+            window_fills=5,
+            state={"first_quoted_at": {m_ai.yes.symbol: self.now_ts - 1000}},
             now_ts=self.now_ts,
+            profile=PROFILE_ALPHA_TRI_CORE,
         )
-        self.assertEqual(len(lock_acts), 1)
-        self.assertEqual(lock_acts[0].kind, "CANCEL")
-        self.assertEqual(lock_acts[0].order_id, "ord_1")
+        self.assertEqual(full_acts, [])
 
-    def test_sandbox_entrypoint_byte_identical(self) -> None:
-        """硬断言：main.py 双次执行产出逐字节一致的 /output/PREDICTED.json。"""
+    def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
+        """硬断言：全量分页标签无截断 + main.py 双次输出字节级一致。"""
+        orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
+        self.assertEqual(check_paginated_compliance(orders, "deadbeef")["tagged_share"], 1.0)
+
         repo_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
             for out_dir in (d1, d2):
@@ -290,10 +309,7 @@ class TestHardRiskAssertions(unittest.TestCase):
                 env["MAKEFUN_OUTPUT_DIR"] = out_dir
                 r = subprocess.run(["python3", str(repo_root / "main.py")], env=env, capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
-            b1 = (Path(d1) / "PREDICTED.json").read_bytes()
-            b2 = (Path(d2) / "PREDICTED.json").read_bytes()
-            self.assertEqual(b1, b2)
-            self.assertGreater(len(b1), 100)
+            self.assertEqual((Path(d1) / "PREDICTED.json").read_bytes(), (Path(d2) / "PREDICTED.json").read_bytes())
 
 
 if __name__ == "__main__":

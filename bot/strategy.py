@@ -1,10 +1,9 @@
-"""核心策略引擎：跨市场定量错价(A) + 分散短到期收益篮子(B) + 零费被动做市/套利/轮动(C) + 榜单风控状态机(D)。"""
+"""V3 核心策略引擎：双轨冲前三配置 + 加密障碍期权定量定价 + 零费被动做市吃点差 + 旧仓无损回收 + 榜单风控状态机。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import time
 from typing import Any
 
 from .api import BinaryMarket, CryptoVolSnapshot, Position, SideBook
@@ -18,27 +17,30 @@ from .config import (
     EARLY_TAKE_PROFIT_BID,
     EARLY_TP_MIN_CAPTURE,
     FINAL_LOCK_SEC,
+    LEGACY_BOND_PASSIVE_WAIT_SEC,
+    LEGACY_CUBA_PASSIVE_WAIT_SEC,
     MAX_24H_SHOCK_ABS,
-    MAX_CLUSTER_FRAC,
     MAX_ENTRY_SPREAD,
     MAX_OPEN_ORDERS,
-    MAX_SINGLE_EVENT_FRAC,
     MAX_SINGLE_ORDER_FRAC,
-    MAX_TOTAL_DEPLOY_FRAC,
     MIN_24H_VOLUME_USD,
     MIN_ANN_YIELD_CARRY,
     MIN_FILLS_TARGET,
     MIN_NET_EDGE_PASSIVE,
     MIN_ORDER_NOTIONAL_USD,
     MIN_ORDER_QTY,
+    MM_STOP_LOSS_DROP_FRAC,
+    MM_WHITELIST,
+    PROFILE_ALPHA_NO_CUBA,
     REPRICE_COOLDOWN_SEC,
-    RESEARCH_ANCHORS,
     STOP_LOSS_CONFIRM_TICKS,
     STOP_LOSS_DROP_FRAC,
+    StrategyProfile,
     TOXIC_SLUGS,
     ULTRA_SAFE_CROSS_PRICE,
     ULTRA_SAFE_WAIT_SEC,
     UTC_SPLIT_GUARD_MIN,
+    WAVE2_START_TS,
     WINDOW_END,
     classify_theme,
 )
@@ -66,13 +68,13 @@ class Opportunity:
     best_ask: float
     passive_price: float
     fair_prob: float
-    edge: float             # fair_prob - passive_price
-    ann_yield: float        # 年化到期收益
+    edge: float
+    ann_yield: float
     days_left: float
-    target_frac: float      # 目标权益占比（执行层二次硬校验 <= 8%）
+    target_frac: float
     priority: int
     risk_tier: str          # "arb" | "quant_crypto" | "alpha" | "bond" | "wave2"
-    source: str             # 信号来源说明
+    source: str
 
 
 @dataclass
@@ -95,7 +97,7 @@ def determine_regime(
     day_open_equity: float,
     lb_summary: dict[str, Any],
 ) -> str:
-    """榜单与剩余时间感知状态机：FINAL_LOCK / DEFEND_LEAD / DD_FREEZE / DEPLOY。"""
+    """榜单真值与 UTC 切段感知状态机：FINAL_LOCK / DEFEND_LEAD / DD_FREEZE / DEPLOY。"""
     window_end_ts = WINDOW_END.timestamp()
     sec_left = window_end_ts - now_ts
     if sec_left <= FINAL_LOCK_SEC:
@@ -105,9 +107,9 @@ def determine_regime(
     if day_ret <= DAILY_DD_FREEZE_FRAC:
         return "DD_FREEZE"
 
-    # UTC 00:00 切段防回撤守卫：当日已有显著浮盈 (>= +1.5%) 时，切段前 15 分钟暂缓新开中风险仓
+    # UTC 00:00 切段防回撤守卫：当日大赚 >= +2% 时，切段前 15 分钟暂缓新开中风险仓
     now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-    if day_ret >= 0.015 and now_dt.hour == 23 and now_dt.minute >= (60 - UTC_SPLIT_GUARD_MIN):
+    if day_ret >= 0.020 and now_dt.hour == 23 and now_dt.minute >= (60 - UTC_SPLIT_GUARD_MIN):
         return "DD_FREEZE"
 
     own_rank = lb_summary.get("own_rank")
@@ -115,10 +117,10 @@ def determine_regime(
     p2_mppm = (lb_summary.get("p2") or {}).get("mppm") or 0.0
     top_profit = float(lb_summary.get("live_top_max_profit") or 0.0)
     own_profit = equity - 100_000.0
-    # 严防滞后 dev 榜误锁：必须同时满足官方排名 #1 且实时净利显著领先真实榜首，才切入防守锁盈
-    if own_rank == 1 and own_mppm > max(2.0, p2_mppm * 1.15) and own_profit > max(4_000.0, top_profit * 1.10):
+    # 严防滞后 dev 榜误锁：必须官方排名 #1 且实时净利领先第二名/榜首 >= 15% 且盈利 > $10,000 才切入防守锁盈
+    if own_rank == 1 and own_mppm > max(4.0, p2_mppm * 1.15) and own_profit > max(10_000.0, top_profit * 1.10):
         return "DEFEND_LEAD"
-    if sec_left <= 18 * 3600 and own_profit > 3_500.0 and own_rank is not None and own_rank <= 3:
+    if sec_left <= 12 * 3600 and own_profit > 12_000.0 and own_rank is not None and own_rank <= 2:
         return "DEFEND_LEAD"
     return "DEPLOY"
 
@@ -147,13 +149,13 @@ def evaluate_opportunities(
     crypto_snaps: dict[str, CryptoVolSnapshot],
     now_ts: float,
     regime: str,
+    profile: StrategyProfile = PROFILE_ALPHA_NO_CUBA,
 ) -> list[Opportunity]:
-    """融合策略 A（加密期权定量定价）与策略 B（短到期高确定性分散篮子 + Wave-2 自动发现）。"""
+    """融合策略 A（加密障碍期权实时定价）+ 策略 B（按轨道配置重仓高 EV 主线 + Wave-2 自动接力）。"""
     window_end_ts = WINDOW_END.timestamp()
     opps: list[Opportunity] = []
 
     for m in markets:
-        # 1. 硬排除：争议合约、非赛期内到期、流动性枯竭或 24h 暴跌异动
         if m.slug in TOXIC_SLUGS:
             continue
         if m.end_ts <= now_ts + 1800.0 or m.end_ts > window_end_ts:
@@ -163,17 +165,20 @@ def evaluate_opportunities(
         if m.one_day_change is not None and abs(m.one_day_change) > MAX_24H_SHOCK_ABS:
             continue
 
+        theme = classify_theme(m.slug, m.question, m.event_slug)
+        if theme in profile.excluded_themes:
+            continue
+
         days_left = max(0.25, (m.end_ts - now_ts) / 86400.0)
         t_years = days_left / 365.0
-        theme = classify_theme(m.slug, m.question, m.event_slug)
 
-        # 2. 策略 A：加密货币价格门槛合约实时定量定价（Black-Scholes / 障碍期权）
+        # 1. 策略 A：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价
+        # 仅当收益率具备显著冲前三意义（净边际 >= 1.2% 或年化 >= 120%）才占用核心资金，杜绝 0.994 低效死钱
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
             p_yes = fair_yes_prob_crypto(cspec, snap.spot, t_years, snap.realized_vol_30d, snap.implied_vol_atm)
-            candidates = [("YES", m.yes, p_yes), ("NO", m.no, 1.0 - p_yes)]
-            for side, sb, fair_p in candidates:
+            for side, sb, fair_p in (("YES", m.yes, p_yes), ("NO", m.no, 1.0 - p_yes)):
                 opp = _build_opp_from_side(
                     m=m,
                     theme=theme,
@@ -181,18 +186,20 @@ def evaluate_opportunities(
                     sb=sb,
                     fair_prob=fair_p,
                     days_left=days_left,
-                    base_cap=MAX_SINGLE_EVENT_FRAC,
-                    priority=2 if fair_p >= 0.985 else 8,
+                    base_cap=min(0.20, profile.max_single_event_frac),
+                    max_event_cap=profile.max_single_event_frac,
+                    priority=2 if fair_p >= 0.94 else 6,
                     risk_tier="quant_crypto",
                     source=f"bs_{cspec.payoff_type}_{cspec.asset}_S{snap.spot:.0f}_K{cspec.strike:.0f}",
-                    min_edge=0.002 if fair_p >= 0.99 else 0.03,
+                    min_edge=0.012,
+                    min_ann_yield=1.20,
                 )
                 if opp is not None:
                     opps.append(opp)
             continue
 
-        # 3. 策略 B1：经外部真值核验的赛期内锚定机会
-        anchor = RESEARCH_ANCHORS.get(m.slug)
+        # 2. 策略 B1：当前轨道（A 零古巴 / B 三核重仓）核定高 EV 核心锚点
+        anchor = profile.anchors.get(m.slug)
         if anchor is not None:
             if regime in ("DEFEND_LEAD", "DD_FREEZE") and anchor.risk_tier != "bond":
                 continue
@@ -204,27 +211,29 @@ def evaluate_opportunities(
                 sb=sb,
                 fair_prob=anchor.fair_prob,
                 days_left=days_left,
-                base_cap=min(anchor.target_frac, MAX_SINGLE_EVENT_FRAC),
+                base_cap=min(anchor.target_frac, profile.max_single_event_frac),
+                max_event_cap=profile.max_single_event_frac,
                 priority=anchor.priority,
                 risk_tier=anchor.risk_tier,
-                source="research_anchor",
+                source=f"{profile.name}_anchor",
                 min_edge=MIN_NET_EDGE_PASSIVE,
+                min_ann_yield=MIN_ANN_YIELD_CARRY,
             )
             if opp is not None:
                 opps.append(opp)
             continue
 
-        # 4. 策略 B2（Wave-2 自动发现）：赛期内新上架的高流动性极高胜率短到期合约（1月1-2日接力）
-        if m.volume_24h >= 30_000.0 and days_left <= 4.5:
+        # 3. 策略 B2（Wave-2 自动接力）：仅针对 12/31 之后到期（1/1–1/2 窗口内）的高流动合约接力复利
+        # 严格限定 m.end_ts > WAVE2_START_TS，绝不抢占 12/31 核心锚点的主题预算
+        if m.volume_24h >= 25_000.0 and m.end_ts > WAVE2_START_TS and days_left <= 3.2:
             for side, sb in (("YES", m.yes), ("NO", m.no)):
                 if sb.best_bid is None or sb.best_ask is None:
                     continue
                 mid = 0.5 * (sb.best_bid + sb.best_ask)
                 spread = sb.best_ask - sb.best_bid
-                if 0.94 <= mid <= 0.996 and spread <= 0.020:
+                if 0.86 <= mid <= 0.992 and spread <= 0.025:
                     if regime in ("DEFEND_LEAD", "DD_FREEZE") and mid < 0.985:
                         continue
-                    # 极保守收缩估计：只假设剩余尾部概率存在 35% 过度定价（典型长期偏好偏差）
                     fair_p = 1.0 - (1.0 - mid) * 0.65
                     opp = _build_opp_from_side(
                         m=m,
@@ -233,16 +242,17 @@ def evaluate_opportunities(
                         sb=sb,
                         fair_prob=fair_p,
                         days_left=days_left,
-                        base_cap=0.055,
-                        priority=25,
-                        risk_tier="bond" if mid >= 0.985 else "wave2",
+                        base_cap=min(0.18, profile.max_single_event_frac),
+                        max_event_cap=profile.max_single_event_frac,
+                        priority=15,
+                        risk_tier="wave2",
                         source="wave2_auto_carry",
-                        min_edge=0.0015,
+                        min_edge=0.004,
+                        min_ann_yield=0.80,
                     )
                     if opp is not None:
                         opps.append(opp)
 
-    # 按优先级、风险层与年化净收益排序
     opps.sort(key=lambda o: (o.priority, -o.ann_yield))
     return opps
 
@@ -256,18 +266,19 @@ def _build_opp_from_side(
     fair_prob: float,
     days_left: float,
     base_cap: float,
+    max_event_cap: float,
     priority: int,
     risk_tier: str,
     source: str,
     min_edge: float,
+    min_ann_yield: float,
 ) -> Opportunity | None:
     if sb.best_bid is None or sb.best_ask is None:
         return None
     spread = sb.best_ask - sb.best_bid
     if spread > MAX_ENTRY_SPREAD or spread < 0.0:
         return None
-    # 拒绝过低胜率彩票（防止 gamma=10 暴击）
-    if fair_prob < 0.88:
+    if fair_prob < 0.86:
         return None
 
     max_entry = fair_prob - min_edge
@@ -281,13 +292,12 @@ def _build_opp_from_side(
 
     yld = (1.0 - p_entry) / p_entry
     ann_yld = yld * (365.0 / days_left)
-    if ann_yld < MIN_ANN_YIELD_CARRY:
+    if ann_yld < min_ann_yield:
         return None
 
-    # 1/4 Kelly 与硬上限取最小值
-    kelly_frac = fractional_kelly_binary(fair_prob, p_entry, fraction=0.25)
-    # 对于极高确定性短债（>=0.992），凯利分数会接近满仓，由 base_cap 和 8% 单事件硬上限精确封顶
-    target_frac = min(base_cap, MAX_SINGLE_EVENT_FRAC, max(kelly_frac, base_cap if fair_prob >= 0.99 else kelly_frac))
+    # 1/2 凯利（进攻冲前三）并严格封顶在轨道配置的 base_cap 与 max_event_cap 内
+    kelly_frac = fractional_kelly_binary(fair_prob, p_entry, fraction=0.50)
+    target_frac = min(base_cap, max_event_cap, max(kelly_frac, base_cap if edge >= 0.025 else kelly_frac))
     if target_frac <= 0.005:
         return None
 
@@ -325,15 +335,18 @@ def enforce_risk_caps_and_plan(
     window_fills: int,
     state: dict[str, Any],
     now_ts: float,
+    profile: StrategyProfile = PROFILE_ALPHA_NO_CUBA,
 ) -> list[PlannedAction]:
-    """综合风险核算、止盈止损、被动挂单改价、双边套利与新仓部署，输出全部待执行动作。"""
+    """综合风险核算、旧仓零费回收、双确认止损、提前止盈、双边套利、核心部署与零费做市吃点差。"""
     actions: list[PlannedAction] = []
     market_by_sym: dict[str, tuple[BinaryMarket, SideBook, str]] = {}
+    market_by_slug: dict[str, BinaryMarket] = {}
     for m in markets:
+        market_by_slug[m.slug] = m
         market_by_sym[m.yes.symbol] = (m, m.yes, "YES")
         market_by_sym[m.no.symbol] = (m, m.no, "NO")
 
-    # 1. FINAL_LOCK 阶段：截稿前 10 分钟清空全部未成交挂单，锁死合规状态
+    # 1. FINAL_LOCK：截稿前 10 分钟撤销全部未成交挂单，锁定合规
     if regime == "FINAL_LOCK":
         for o in open_orders:
             oid = str(o.get("id") or "")
@@ -341,8 +354,30 @@ def enforce_risk_caps_and_plan(
                 actions.append(PlannedAction(kind="CANCEL", symbol=str(o.get("symbol") or ""), reason="final_lock_cancel", order_id=oid))
         return actions
 
-    # 2. 持仓风控巡检：止损保护（防突发黑天鹅砸穿 gamma=10）与提前收敛被动止盈轮动
-    held_sell_syms: set[str] = {str(o.get("symbol")) for o in open_orders if o.get("side") == "sell"}
+    opp_by_sym = {o.symbol: o for o in opportunities}
+    mm_symbols: dict[str, tuple[BinaryMarket, SideBook]] = {}
+    for slug, mm_side in MM_WHITELIST.items():
+        m_obj = market_by_slug.get(slug)
+        if not m_obj:
+            continue
+        th = classify_theme(m_obj.slug, m_obj.question, m_obj.event_slug)
+        if th in profile.excluded_themes:
+            continue
+        sb_obj = m_obj.yes if mm_side == "YES" else m_obj.no
+        if sb_obj.symbol not in opp_by_sym:
+            mm_symbols[sb_obj.symbol] = (m_obj, sb_obj)
+
+    open_sell_orders_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for o in open_orders:
+        if o.get("side") == "sell":
+            open_sell_orders_by_sym.setdefault(str(o.get("symbol") or ""), []).append(o)
+
+    stop_strikes: dict[str, int] = state.setdefault("stop_strikes", {})
+    legacy_exit_started: dict[str, float] = state.setdefault("legacy_exit_started", {})
+    reprice_ts_map: dict[str, float] = state.setdefault("last_reprice_at", {})
+    first_quoted_map: dict[str, float] = state.setdefault("first_quoted_at", {})
+
+    # 2. 持仓巡检：遗留旧仓回收 / 做市库存止盈卖单 / 双确认止损 / 提前收敛止盈
     for sym, pos in positions.items():
         if pos.qty <= 0.0:
             continue
@@ -352,8 +387,134 @@ def enforce_risk_caps_and_plan(
         m, sb, side_name = info
         if sb.best_bid is None or sb.best_ask is None:
             continue
+        theme = classify_theme(m.slug, m.question, m.event_slug)
+        has_open_sell = bool(open_sell_orders_by_sym.get(sym))
+        mid_px = 0.5 * (sb.best_bid + sb.best_ask)
 
-        # 2a. 加密货币实时障碍逼近预警止损
+        # 2a. 做市白名单库存管理：成交后立即挂严格 > best_bid 的零费被动卖单收割点差
+        if sym in mm_symbols:
+            if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - MM_STOP_LOSS_DROP_FRAC):
+                stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
+                if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
+                    stop_strikes[sym] = 0
+                    for so in open_sell_orders_by_sym.get(sym, []):
+                        if so.get("id"):
+                            actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="mm_stop_cancel_sell", order_id=str(so["id"])))
+                    actions.append(
+                        PlannedAction(
+                            kind="SELL_MARKET",
+                            symbol=sym,
+                            reason=f"mm_stop_loss_avg_{pos.avg_cost:.3f}_mid_{mid_px:.3f}",
+                            qty=pos.qty,
+                            est_price=sb.best_bid,
+                            exact_qty_text=pos.qty_text,
+                        )
+                    )
+                    continue
+            else:
+                stop_strikes[sym] = 0
+
+            if not has_open_sell:
+                tick_f = float(sb.price_increment)
+                min_tp = max(pos.avg_cost + max(tick_f, 0.005), sb.best_bid + tick_f)
+                sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=min_tp)
+                if sell_px:
+                    actions.append(
+                        PlannedAction(
+                            kind="SELL_LIMIT",
+                            symbol=sym,
+                            reason=f"mm_zero_fee_take_spread_avg_{pos.avg_cost:.3f}",
+                            qty=pos.qty,
+                            limit_price=sell_px,
+                            est_price=float(sell_px),
+                            exact_qty_text=pos.qty_text,
+                        )
+                    )
+            continue
+
+        # 2b. 轨道 A 遗留非目标旧仓回收（古巴隔离清零 + 0.990+ 死债零费换现，15分钟未成自动解锁）
+        is_excluded = theme in profile.excluded_themes
+        is_non_target_legacy = profile.recycle_legacy and (sym not in opp_by_sym) and (m.slug not in profile.anchors)
+        if is_excluded or is_non_target_legacy:
+            # 跳过低于平台最小下单份数的极微碎股（如 1.1 股），避免反复触发 min_qty 拒绝
+            if pos.qty < max(MIN_ORDER_QTY, sb.min_qty):
+                continue
+            start_ts = legacy_exit_started.setdefault(sym, now_ts)
+            # 若属于硬隔离主题（如 A 号的古巴旧仓）等待超过 15 分钟仍未被动成交，果断市价清空实现真正 0% 敞口
+            if is_excluded and (now_ts - start_ts) >= LEGACY_CUBA_PASSIVE_WAIT_SEC:
+                for so in open_sell_orders_by_sym.get(sym, []):
+                    if so.get("id"):
+                        actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="excluded_force_exit_cancel", order_id=str(so["id"])))
+                actions.append(
+                    PlannedAction(
+                        kind="SELL_MARKET",
+                        symbol=sym,
+                        reason=f"excluded_theme_{theme}_clean_exit",
+                        qty=pos.qty,
+                        est_price=sb.best_bid,
+                        exact_qty_text=pos.qty_text,
+                    )
+                )
+                continue
+
+            # 若属于低效死债（avg>=0.990）被动挂卖 15 分钟仍排队未成，且买一距均价 <= 2 ticks（损 <0.25% 换 +10% 主线），直接买一解锁现金
+            if (
+                not is_excluded
+                and pos.avg_cost >= 0.990
+                and (now_ts - start_ts) >= LEGACY_BOND_PASSIVE_WAIT_SEC
+                and sb.best_bid >= pos.avg_cost - 0.002
+            ):
+                already_at_bid = any(float(so.get("limit_price") or 1.0) <= sb.best_bid + 1e-9 for so in open_sell_orders_by_sym.get(sym, []))
+                if not already_at_bid:
+                    for so in open_sell_orders_by_sym.get(sym, []):
+                        if so.get("id"):
+                            actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="legacy_bond_timeout_cancel", order_id=str(so["id"])))
+                    actions.append(
+                        PlannedAction(
+                            kind="SELL_LIMIT",
+                            symbol=sym,
+                            reason="legacy_bond_timeout_fast_unlock",
+                            qty=pos.qty,
+                            limit_price=quantize_price(sb.best_bid, sb.price_increment, round_up=False),
+                            est_price=sb.best_bid,
+                            exact_qty_text=pos.qty_text,
+                        )
+                    )
+                continue
+
+            if not has_open_sell:
+                # 若买一价已 >= 均价（如 Trump 0.998），直接买一落袋瞬间解锁现金（费用 < 0.01%）；否则挂卖一零费出清
+                if pos.avg_cost >= 0.990 and sb.best_bid >= pos.avg_cost:
+                    actions.append(
+                        PlannedAction(
+                            kind="SELL_LIMIT",
+                            symbol=sym,
+                            reason="legacy_bond_breakeven_instant_unlock",
+                            qty=pos.qty,
+                            limit_price=quantize_price(sb.best_bid, sb.price_increment, round_up=False),
+                            est_price=sb.best_bid,
+                            exact_qty_text=pos.qty_text,
+                        )
+                    )
+                else:
+                    # 挂在卖一价（且严格 > 买一，0% 手续费无损换现）
+                    floor_px = min(sb.best_ask, max(pos.avg_cost, sb.best_bid + float(sb.price_increment)))
+                    sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=floor_px)
+                    if sell_px:
+                        actions.append(
+                            PlannedAction(
+                                kind="SELL_LIMIT",
+                                symbol=sym,
+                                reason="legacy_zero_fee_passive_recycle",
+                                qty=pos.qty,
+                                limit_price=sell_px,
+                                est_price=float(sell_px),
+                                exact_qty_text=pos.qty_text,
+                            )
+                        )
+            continue
+
+        # 2c. 加密货币实时障碍逼近预警止损
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
@@ -373,9 +534,7 @@ def enforce_risk_caps_and_plan(
                 )
                 continue
 
-        # 2b. 突发基本面恶化止损：防薄盘口毛刺，须连续 2 个轮询周期确认中间价跌破 avg_cost 12% 才执行市价止损
-        stop_strikes: dict[str, int] = state.setdefault("stop_strikes", {})
-        mid_px = 0.5 * (sb.best_bid + sb.best_ask)
+        # 2d. 突发基本面恶化双确认止损（防薄盘口毛刺）
         if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - STOP_LOSS_DROP_FRAC):
             stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
             if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
@@ -394,10 +553,10 @@ def enforce_risk_caps_and_plan(
         else:
             stop_strikes[sym] = 0
 
-        # 2c. 策略 C3 提前收敛零费止盈轮动：中风险持仓(avg_cost < 0.95)已涨至 >=0.985 兑现 >=82% 收益
+        # 2e. 提前收敛零费被动止盈轮动
         if pos.avg_cost > 0.0 and pos.avg_cost < 0.95 and sb.best_bid >= EARLY_TAKE_PROFIT_BID:
             captured = (sb.best_bid - pos.avg_cost) / max(1e-6, 1.0 - pos.avg_cost)
-            if captured >= EARLY_TP_MIN_CAPTURE and sym not in held_sell_syms:
+            if captured >= EARLY_TP_MIN_CAPTURE and not has_open_sell:
                 sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=EARLY_TAKE_PROFIT_BID)
                 if sell_px:
                     actions.append(
@@ -412,16 +571,17 @@ def enforce_risk_caps_and_plan(
                         )
                     )
 
-    # 3. 统计当前全部已占用敞口（按单事件 slug 与按主题 cluster 双重核算，含在途买单！）
+    # 3. 统计全部在持与在途买单敞口
     event_exposure: dict[str, float] = {}
     cluster_exposure: dict[str, float] = {}
-    sym_exposure: dict[str, float] = {}
+    mm_exposure = 0.0
     total_deployed = 0.0
 
     for sym, pos in positions.items():
         val = max(pos.market_value, pos.cost_basis)
         total_deployed += val
-        sym_exposure[sym] = sym_exposure.get(sym, 0.0) + val
+        if sym in mm_symbols:
+            mm_exposure += val
         info = market_by_sym.get(sym)
         if info:
             m = info[0]
@@ -433,12 +593,7 @@ def enforce_risk_caps_and_plan(
             event_exposure[sym] = event_exposure.get(sym, 0.0) + val
             cluster_exposure[th] = cluster_exposure.get(th, 0.0) + val
 
-    # 检查现有挂单：过期/偏离盘口过远/超出目标的买单先撤单释放资金
-    opp_by_sym = {o.symbol: o for o in opportunities}
     open_buy_orders_by_sym: dict[str, list[dict[str, Any]]] = {}
-    reprice_ts_map: dict[str, float] = state.setdefault("last_reprice_at", {})
-    first_quoted_map: dict[str, float] = state.setdefault("first_quoted_at", {})
-
     kept_open_count = 0
     for o in open_orders:
         if o.get("side") != "buy":
@@ -449,26 +604,38 @@ def enforce_risk_caps_and_plan(
         rem_qty = max(0.0, float(o.get("qty") or 0.0) - float(o.get("filled_qty") or 0.0))
         lp = float(o.get("limit_price") or 0.0)
         opp = opp_by_sym.get(sym)
+        is_mm = sym in mm_symbols
 
         should_cancel = False
         cancel_reason = ""
-        if opp is None:
+        if opp is None and not is_mm:
             should_cancel = True
             cancel_reason = "no_longer_qualified"
+        elif is_mm:
+            m_mm, sb_mm = mm_symbols[sym]
+            if regime != "DEPLOY" or sb_mm.best_bid is None or sb_mm.best_ask is None:
+                should_cancel = True
+                cancel_reason = "mm_pause_regime"
+            elif lp >= sb_mm.best_ask:
+                should_cancel = True
+                cancel_reason = "mm_would_cross"
+            elif (sb_mm.best_bid - lp) >= float(sb_mm.price_increment) * 2 and (now_ts - reprice_ts_map.get(sym, 0.0)) >= REPRICE_COOLDOWN_SEC:
+                should_cancel = True
+                cancel_reason = "mm_reprice_bid"
         else:
+            assert opp is not None
             tick = float(opp.price_increment)
             reprice_step = tick if tick >= 0.01 else (2.0 * tick)
             last_rp = reprice_ts_map.get(sym, 0.0)
-            # 若挂单价高于最新合理价（含风险边际）或落后盘口超过步长且已过冷却期 -> 撤单重挂
             if lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
                 should_cancel = True
                 cancel_reason = "above_fair_cap"
             elif (opp.passive_price - lp) >= (reprice_step - 1e-9) and (now_ts - last_rp) >= REPRICE_COOLDOWN_SEC:
                 should_cancel = True
                 cancel_reason = "reprice_chase_bid"
-            elif lp >= opp.best_ask and opp.best_ask < ULTRA_SAFE_CROSS_PRICE:
+            elif lp >= opp.best_ask and opp.best_ask < ULTRA_SAFE_CROSS_PRICE and (opp.fair_prob - opp.best_ask - taker_fee_per_share(opp.best_ask)) < ALPHA_CROSS_MIN_NET_EDGE:
                 should_cancel = True
-                cancel_reason = "would_cross_ask"
+                cancel_reason = "would_cross_low_edge"
 
         if should_cancel and oid:
             actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason=cancel_reason, order_id=oid))
@@ -478,63 +645,60 @@ def enforce_risk_caps_and_plan(
             open_buy_orders_by_sym.setdefault(sym, []).append(o)
             res_usd = rem_qty * lp
             total_deployed += res_usd
-            sym_exposure[sym] = sym_exposure.get(sym, 0.0) + res_usd
+            if is_mm:
+                mm_exposure += res_usd
             if opp:
                 event_exposure[opp.slug] = event_exposure.get(opp.slug, 0.0) + res_usd
                 cluster_exposure[opp.theme] = cluster_exposure.get(opp.theme, 0.0) + res_usd
 
-    # 4. 策略 C1：双边无风险套利优先（不受方向性风险约束，仍受单事件 <=8% 和单笔 <=18% 约束）
+    # 4. 策略 C1：双边无风险套利优先
     arbs = detect_dual_leg_arbs(markets, now_ts)
-    max_deploy_usd = equity * (DEFEND_DEPLOY_FRAC if regime == "DEFEND_LEAD" else MAX_TOTAL_DEPLOY_FRAC)
-    avail_cash = max(0.0, cash - equity * 0.03)
+    max_deploy_usd = equity * (DEFEND_DEPLOY_FRAC if regime == "DEFEND_LEAD" else profile.max_total_deploy_frac)
+    avail_cash = max(0.0, min(cash - equity * 0.02, max_deploy_usd - total_deployed))
+
     for m, combined_cost, edge_arb in arbs:
         if kept_open_count + 2 > MAX_OPEN_ORDERS:
             break
-        ev_room = equity * MAX_SINGLE_EVENT_FRAC - event_exposure.get(m.slug, 0.0)
-        budget = min(ev_room, avail_cash, max_deploy_usd - total_deployed, equity * MAX_SINGLE_ORDER_FRAC)
+        ev_room = equity * profile.max_single_event_frac - event_exposure.get(m.slug, 0.0)
+        budget = min(ev_room, avail_cash, equity * MAX_SINGLE_ORDER_FRAC)
         if budget < MIN_ORDER_NOTIONAL_USD * 2:
             continue
         arb_qty = min(budget / combined_cost, m.yes.ask_size, m.no.ask_size)
         if arb_qty < MIN_ORDER_QTY:
             continue
-        actions.append(
-            PlannedAction(
-                kind="BUY_MARKET",
-                symbol=m.yes.symbol,
-                reason=f"dual_leg_arb_edge_{edge_arb:.4f}",
-                qty=arb_qty,
-                est_price=m.yes.best_ask or 0.5,
-                theme=classify_theme(m.slug, m.question, m.event_slug),
-                slug=m.slug,
+        for sb_leg in (m.yes, m.no):
+            actions.append(
+                PlannedAction(
+                    kind="BUY_MARKET",
+                    symbol=sb_leg.symbol,
+                    reason=f"dual_leg_arb_edge_{edge_arb:.4f}",
+                    qty=arb_qty,
+                    est_price=sb_leg.best_ask or 0.5,
+                    theme=classify_theme(m.slug, m.question, m.event_slug),
+                    slug=m.slug,
+                )
             )
-        )
-        actions.append(
-            PlannedAction(
-                kind="BUY_MARKET",
-                symbol=m.no.symbol,
-                reason=f"dual_leg_arb_edge_{edge_arb:.4f}",
-                qty=arb_qty,
-                est_price=m.no.best_ask or 0.5,
-                theme=classify_theme(m.slug, m.question, m.event_slug),
-                slug=m.slug,
-            )
-        )
         spent = arb_qty * combined_cost
         event_exposure[m.slug] = event_exposure.get(m.slug, 0.0) + spent
         total_deployed += spent
-        avail_cash -= spent
+        avail_cash = max(0.0, avail_cash - spent)
         kept_open_count += 2
 
-    # 5. 策略 A + B + C2：按优先级分配剩余额度，严格执行单事件 <=8%、主题 <=15%、单笔 <=18% 硬上限
+    # 5. 核心高 EV 仓位部署（严格遵守轨道单事件/集群上限与单笔 <=18% size_cap）
     need_fast_compliance_fills = window_fills < MIN_FILLS_TARGET
     for opp in opportunities:
         if kept_open_count >= MAX_OPEN_ORDERS:
             break
-        if avail_cash < MIN_ORDER_NOTIONAL_USD or total_deployed >= max_deploy_usd - MIN_ORDER_NOTIONAL_USD:
-            break
 
-        # 若该合约已有未撤买单，避免重复叠单；检查是否需要“防踏空超时轻跨”且严禁同价位撤单重挂
         existing_open = open_buy_orders_by_sym.get(opp.symbol, [])
+        single_event_cap_usd = equity * min(opp.target_frac, profile.max_single_event_frac)
+        cluster_cap_usd = equity * profile.max_cluster_frac
+        event_room = single_event_cap_usd - event_exposure.get(opp.slug, 0.0)
+        cluster_room = cluster_cap_usd - cluster_exposure.get(opp.theme, 0.0)
+        total_room = max_deploy_usd - total_deployed
+        order_cap = equity * MAX_SINGLE_ORDER_FRAC
+        topup_usd = min(event_room, cluster_room, total_room, avail_cash, order_cap)
+
         if existing_open:
             first_q = first_quoted_map.get(opp.symbol, now_ts)
             waited = now_ts - first_q
@@ -544,16 +708,14 @@ def enforce_risk_caps_and_plan(
             taker_f = taker_fee_per_share(q_ask_f)
             net_cross_edge = opp.fair_prob - q_ask_f - taker_f
 
-            # 条件 1：极安全短债等待超时或凑合规成交（必须严格抬价 q_ask > cur_max_lp，杜绝同价位循环撤挂！）
             allow_bond_cross = (
                 opp.best_ask >= ULTRA_SAFE_CROSS_PRICE
                 and net_cross_edge >= 0.0008
                 and q_ask_f > cur_max_lp + 1e-9
                 and (waited >= ULTRA_SAFE_WAIT_SEC or need_fast_compliance_fills)
             )
-            # 条件 2：高净边际 Alpha 合约贴问价排队超 8 分钟仍几乎未成 -> 切片轻跨一档防踏空/逆向选择
             allow_alpha_cross = (
-                opp.risk_tier in ("alpha", "quant_crypto")
+                opp.risk_tier in ("alpha", "quant_crypto", "wave2")
                 and waited >= ALPHA_CROSS_WAIT_SEC
                 and (opp.best_ask - opp.best_bid) <= ALPHA_CROSS_MAX_SPREAD + 1e-9
                 and net_cross_edge >= ALPHA_CROSS_MIN_NET_EDGE
@@ -583,21 +745,19 @@ def enforce_risk_caps_and_plan(
                     )
                     first_quoted_map[opp.symbol] = now_ts
                     reprice_ts_map[opp.symbol] = now_ts
+                continue
+
+            # 若尚有充足补仓空间（如单笔18%拆单后的第二笔7%补满25%，或回收旧仓释放现金），保留原队首优先权并追加第二笔被动单
+            if len(existing_open) >= 2 or topup_usd < max(1000.0, equity * 0.02):
+                continue
+
+        if avail_cash < MIN_ORDER_NOTIONAL_USD or total_deployed >= max_deploy_usd - MIN_ORDER_NOTIONAL_USD:
             continue
 
-        # 精确三重硬风控约束核算
-        single_event_cap_usd = equity * min(opp.target_frac, MAX_SINGLE_EVENT_FRAC)
-        cluster_cap_usd = equity * MAX_CLUSTER_FRAC
-        event_room = single_event_cap_usd - event_exposure.get(opp.slug, 0.0)
-        cluster_room = cluster_cap_usd - cluster_exposure.get(opp.theme, 0.0)
-        total_room = max_deploy_usd - total_deployed
-        order_cap = equity * MAX_SINGLE_ORDER_FRAC
-
-        alloc_usd = min(event_room, cluster_room, total_room, avail_cash, order_cap)
+        alloc_usd = topup_usd
         if alloc_usd < MIN_ORDER_NOTIONAL_USD:
             continue
 
-        # 优先零手续费被动限价买单（strictly < best_ask）
         use_ultra_safe_cross = (
             need_fast_compliance_fills
             and opp.best_ask >= ULTRA_SAFE_CROSS_PRICE
@@ -608,11 +768,9 @@ def enforce_risk_caps_and_plan(
         if use_ultra_safe_cross:
             lp_str = quantize_price(opp.best_ask, opp.price_increment, round_up=True)
             entry_px = float(lp_str)
-            # 对极安全债券若凑合规笔数，拆成合适单笔，但仍全额受 8% 事件/15% 集群约束
             qty = alloc_usd / entry_px
             reason = f"{opp.source}_compliance_bond_cross"
         else:
-            entry_px = opp.passive_price
             lp_str = passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=opp.fair_prob - MIN_NET_EDGE_PASSIVE)
             if lp_str is None:
                 continue
@@ -640,7 +798,50 @@ def enforce_risk_caps_and_plan(
         event_exposure[opp.slug] = event_exposure.get(opp.slug, 0.0) + alloc_usd
         cluster_exposure[opp.theme] = cluster_exposure.get(opp.theme, 0.0) + alloc_usd
         total_deployed += alloc_usd
-        avail_cash -= alloc_usd
+        avail_cash = max(0.0, avail_cash - alloc_usd)
         kept_open_count += 1
+
+    # 6. 零费被动做市吃点差子策略（MM Sleeve）：仅在 DEPLOY 态用机动池做 0% 买 + 0% 卖滚动增益
+    if regime == "DEPLOY" and profile.mm_budget_frac > 0.0:
+        mm_cap_usd = equity * profile.mm_budget_frac
+        per_mm_cap = equity * min(0.04, profile.mm_budget_frac * 0.5)
+        for sym, (m_mm, sb_mm) in mm_symbols.items():
+            if kept_open_count >= MAX_OPEN_ORDERS:
+                break
+            if mm_exposure >= mm_cap_usd - MIN_ORDER_NOTIONAL_USD or avail_cash < MIN_ORDER_NOTIONAL_USD:
+                break
+            if sym in positions or sym in open_buy_orders_by_sym:
+                continue
+            if sb_mm.best_bid is None or sb_mm.best_ask is None:
+                continue
+            spread = sb_mm.best_ask - sb_mm.best_bid
+            mid = 0.5 * (sb_mm.best_bid + sb_mm.best_ask)
+            if not (0.78 <= mid <= 0.96 and 0.008 <= spread <= 0.025):
+                continue
+            # 挂买一（严格 < 卖一，0% 手续费）
+            lp_mm = passive_buy_price(sb_mm.best_bid, sb_mm.best_ask, sb_mm.price_increment, max_price=sb_mm.best_bid)
+            if lp_mm is None:
+                continue
+            mm_alloc = min(per_mm_cap, mm_cap_usd - mm_exposure, avail_cash, equity * MAX_SINGLE_ORDER_FRAC)
+            if mm_alloc < MIN_ORDER_NOTIONAL_USD:
+                continue
+            mm_qty = mm_alloc / float(lp_mm)
+            if mm_qty < MIN_ORDER_QTY:
+                continue
+            actions.append(
+                PlannedAction(
+                    kind="BUY_LIMIT",
+                    symbol=sym,
+                    reason="mm_zero_fee_passive_bid",
+                    qty=mm_qty,
+                    limit_price=lp_mm,
+                    est_price=float(lp_mm),
+                    theme=classify_theme(m_mm.slug, m_mm.question, m_mm.event_slug),
+                    slug=m_mm.slug,
+                )
+            )
+            mm_exposure += mm_alloc
+            avail_cash = max(0.0, avail_cash - mm_alloc)
+            kept_open_count += 1
 
     return actions

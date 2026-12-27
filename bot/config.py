@@ -1,4 +1,4 @@
-"""策略配置、硬风控常量与主题相关性分类器。"""
+"""V3 双轨冲前三策略配置：支持零古巴防黑天鹅主号(alpha_no_cuba)与三核进攻冲锋号(alpha_tri_core)。"""
 
 from __future__ import annotations
 
@@ -8,49 +8,62 @@ from datetime import datetime, timezone
 COMPETITION_SLUG = "predicted-predictions-week-01"
 WINDOW_START = datetime(2026, 12, 26, 23, 47, 0, tzinfo=timezone.utc)
 WINDOW_END = datetime(2027, 1, 2, 23, 47, 0, tzinfo=timezone.utc)
+WAVE2_START_TS = datetime(2027, 1, 1, 6, 0, 0, tzinfo=timezone.utc).timestamp()
 
 # 平台与合规常量
 ASSET_CLASS = "prediction"
 TIME_IN_FORCE = "gtc"
-TAKER_FEE_COEFF = 0.05  # fee = 0.05 * qty * p * (1 - p); 被动限价挂单为 0
-DAILY_RF_RATE = 0.000116  # 约 4.2%/365
+TAKER_FEE_COEFF = 0.05  # 实测吃单费 = 0.05 * qty * p * (1 - p)；被动挂单 0 手续费
+DAILY_RF_RATE = 0.000116
 
-# 硬性风控红线（启动前单元测试强制断言）
-MAX_SINGLE_EVENT_FRAC = 0.08      # 单一二元事件上限 <= 8% 权益
-MAX_CLUSTER_FRAC = 0.15           # 高度相关同主题总敞口 <= 15% 权益
-MAX_SINGLE_ORDER_FRAC = 0.18      # 单笔下单上限 <= 18% 权益（严守平台 25% size_cap）
-MAX_TOTAL_DEPLOY_FRAC = 0.92      # 正常部署态总投入上限 92%（保留 8% 机动现金）
-DEFEND_DEPLOY_FRAC = 0.45         # 领先防守态上限（仅持高确定性合约与现金）
+# 通用执行硬红线（无论何种风格均严守）
+MAX_SINGLE_ORDER_FRAC = 0.18      # 单笔下单严格 <= 18% 权益（远低于平台 25% size_cap）
+DEFEND_DEPLOY_FRAC = 0.45         # 稳居领跑防守态仓位上限
 MIN_ORDER_QTY = 5.0               # 平台最小下单份数
 MIN_ORDER_NOTIONAL_USD = 25.0     # 过滤极小碎单
 MAX_OPEN_ORDERS = 60              # 远低于平台 200 未结委托上限
 MIN_FILLS_TARGET = 15             # 合规成交目标（高于 >=10 门禁）
 MIN_TAGGED_SHARE_TARGET = 0.95    # 合规标签占比目标（高于 >=80% 门禁）
 
+# 默认保守兼容常量（供基础测试及回退引用）
+MAX_SINGLE_EVENT_FRAC = 0.25
+MAX_CLUSTER_FRAC = 0.45
+MAX_TOTAL_DEPLOY_FRAC = 0.96
+
 # 盘口质量与异常熔断红线
 MAX_ENTRY_SPREAD = 0.035          # 拒绝宽点差枯竭盘口
 MAX_24H_SHOCK_ABS = 0.20          # 单日涨跌幅超 20% 视为异动/争议熔断
 MIN_24H_VOLUME_USD = 15_000.0     # 最低 24h 成交量
-MIN_NET_EDGE_PASSIVE = 0.0012     # 被动挂单最低净边际 (12 bps)
-MIN_ANN_YIELD_CARRY = 0.10        # 最低年化收益率 10%（显著高于无风险利率）
+MIN_NET_EDGE_PASSIVE = 0.0020     # 被动挂单最低净边际 (20 bps)
+MIN_ANN_YIELD_CARRY = 0.15        # 最低年化收益率 15%
 
 # 双边无风险套利门槛（含双边吃单费后仍稳赚）
 ARB_MAX_COMBINED_COST = 0.992
 
-# 止盈轮动与止损保护参数
-EARLY_TAKE_PROFIT_BID = 0.985     # 中风险持仓提前收敛至 0.985+ 时被动止盈轮动
-EARLY_TP_MIN_CAPTURE = 0.82       # 至少兑现 82% 初始理论收益
-STOP_LOSS_DROP_FRAC = 0.12        # 单持仓相对 avg_cost 跌超 12% 触发减仓止损
+# 止盈轮动、止损保护与零费被动做市参数
+EARLY_TAKE_PROFIT_BID = 0.988     # 中风险核心持仓提前收敛至 0.988+ 时被动止盈轮动
+EARLY_TP_MIN_CAPTURE = 0.86       # 至少兑现 86% 初始理论收益
+STOP_LOSS_DROP_FRAC = 0.12        # 核心持仓相对 avg_cost 跌超 12% 触发止损
+MM_STOP_LOSS_DROP_FRAC = 0.06     # 做市库存跌超 6% 触发止损
 STOP_LOSS_CONFIRM_TICKS = 2       # 防薄盘口毛刺：连续 2 个周期确认才触发止损
-DAILY_DD_FREEZE_FRAC = -0.018     # 当日浮亏达 -1.8% 冻结新增中风险仓位
+DAILY_DD_FREEZE_FRAC = -0.025     # 当日浮亏达 -2.5% 冻结新增中风险仓位
 FINAL_LOCK_SEC = 600              # 截稿前 10 分钟清空未成交挂单并锁仓合规
 REPRICE_COOLDOWN_SEC = 90         # 单合约挂单改价冷却，防止刷单
-ULTRA_SAFE_CROSS_PRICE = 0.990    # 极高确定性合约（费率 <0.05%）在被动挂单久不成交时的微跨门槛
-ULTRA_SAFE_WAIT_SEC = 900         # 极高确定性合约等待 15 分钟未成再考虑微跨
-ALPHA_CROSS_WAIT_SEC = 480        # 高边际 Alpha 合约贴问价被动等待 8 分钟未成则启用小切片吃单防踏空
-ALPHA_CROSS_MIN_NET_EDGE = 0.015  # 允许超时轻跨的最低扣费后净优势 (1.5%)
-ALPHA_CROSS_MAX_SPREAD = 0.012    # 允许超时轻跨的最大盘口点差
-UTC_SPLIT_GUARD_MIN = 15          # UTC 00:00 切段前 15 分钟若当日已显著盈利则暂缓新开中风险仓
+ULTRA_SAFE_CROSS_PRICE = 0.990    # 极高确定性短债微跨门槛
+ULTRA_SAFE_WAIT_SEC = 900         # 极高确定性短债超时阈值
+ALPHA_CROSS_WAIT_SEC = 360        # 核心 Alpha 合约贴问价排队 6 分钟未成则轻跨一档防踏空
+ALPHA_CROSS_MIN_NET_EDGE = 0.015  # 超时轻跨最低扣费后净优势 (1.5%)
+ALPHA_CROSS_MAX_SPREAD = 0.015    # 超时轻跨最大点差
+LEGACY_CUBA_PASSIVE_WAIT_SEC = 900  # A号清古巴旧仓：先零费挂卖 15 分钟，未成再市价清零
+LEGACY_BOND_PASSIVE_WAIT_SEC = 900  # A号清 0.990+ 死债：先零费挂卖 15 分钟，未成且亏<=2跳直接解锁现金
+UTC_SPLIT_GUARD_MIN = 15          # UTC 00:00 切段前 15 分钟若当日大赚 >= +2% 暂缓新开仓
+
+# 零费被动做市（Spread Capture）精选高流动独立白名单（与伊朗/古巴/AI核心主题100%零相关）
+MM_WHITELIST: dict[str, str] = {
+    "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506": "YES",
+    "will-satoshi-move-any-bitcoin-by-june-30-2027": "NO",
+    "will-jean-luc-mlenchon-win-the-2027-french-presidential-election": "NO",
+}
 
 # 经核查存在结算规则争议、主观裁决或高方差赌博风险的硬排除清单
 TOXIC_SLUGS: frozenset[str] = frozenset({
@@ -66,34 +79,81 @@ TOXIC_SLUGS: frozenset[str] = frozenset({
 class AnchorSpec:
     side: str          # "YES" or "NO"
     fair_prob: float   # 外部信息核验后的保守真实胜率
-    target_frac: float # 初始目标仓位上限（仍受单事件 <=8% 与主题 <=15% 约束）
+    target_frac: float # 目标权益占比（受当前 Profile 单事件/主题硬上限约束）
     priority: int      # 优先级（越小越优先）
     risk_tier: str     # "alpha" | "bond"
 
 
-# 经 2026-12-27 外部事实与盘口核查后的赛期内核心候选锚点（V2 资金效率优化：砍掉 0.998 死钱，吃满高 Alpha 独立集群并留机动现金）
-# （加密货币价格门槛合约另由 pricing.py 实时 Black-Scholes / 障碍期权引擎动态定价）
-RESEARCH_ANCHORS: dict[str, AnchorSpec] = {
-    # 1. AI 榜单集群（吃满安全上限 15%）：LMArena 实盘 GPT-6.3 Astra 领先 +23~30 Elo，仅剩 4.2 天
-    "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.080, 1, "alpha"),
-    "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.965, 0.070, 2, "alpha"),
-    # 2. 伊朗停火集群（吃满安全上限 15%）：Dec 28 仅剩 36 小时率先结算解锁现金，随后自动二次复利补满 Dec 31 两腿
-    "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.080, 3, "alpha"),
-    "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.920, 0.075, 5, "alpha"),
-    "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.955, 0.075, 6, "alpha"),
-    # 3. 古巴非升级集群（严格总上限 15%，集中配置最高收益前两腿，杜绝前排 70%-99% 单点爆仓）
-    "us-strike-on-cuba-by-december-31": AnchorSpec("NO", 0.910, 0.080, 4, "alpha"),
-    "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.955, 0.070, 7, "alpha"),
-    # 4. 高年化独立短到期精品债券（仅保留年化 >= 38% 标的，不再向 0.998 低收益死钱锁仓，保留约 16% 机动现金狙击 Wave-2/加密新合约）
-    "russia-x-ukraine-ceasefire-by-december-31-2026": AnchorSpec("NO", 0.9965, 0.080, 8, "bond"),
-    "pete-hegseth-out-as-secretary-of-defense-by-december-31": AnchorSpec("NO", 0.9965, 0.075, 9, "bond"),
-    "clarity-act-signed-into-law-in-2026": AnchorSpec("NO", 0.9992, 0.075, 10, "bond"),
-    "jensen-huang-announced-resignation-or-removal-again-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.070, 11, "bond"),
+@dataclass(frozen=True)
+class StrategyProfile:
+    name: str
+    max_single_event_frac: float
+    max_cluster_frac: float
+    max_total_deploy_frac: float
+    excluded_themes: frozenset[str]
+    anchors: dict[str, AnchorSpec]
+    mm_budget_frac: float
+    recycle_legacy: bool
+
+
+# 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI(45%) + 伊朗(45%) + 零费做市/Wave-2(10%)
+# 若古巴突发黑天鹅前 5 全爆仓，本号零伤直接夺冠；古巴无事也可借 12/31 提前结算 + 1/1-2 二轮复利冲前三
+PROFILE_ALPHA_NO_CUBA = StrategyProfile(
+    name="alpha_no_cuba",
+    max_single_event_frac=0.25,
+    max_cluster_frac=0.45,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset({"CUBA"}),
+    mm_budget_frac=0.08,
+    recycle_legacy=True,
+    anchors={
+        # AI 榜单集群（45%）：LMArena GPT-6.3 Astra 领先 +23~30 Elo，12/31 17:00Z 率先结算
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.25, 1, "alpha"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.965, 0.20, 2, "alpha"),
+        # 伊朗停火集群（45%）：Dec 28 先结解锁复利，Dec 31 20:29Z 全部落袋进入 48h Wave-2
+        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.25, 3, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.960, 0.12, 4, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-28": AnchorSpec("YES", 0.986, 0.08, 5, "alpha"),
+    },
+)
+
+# 轨道 B（冲锋二号 alderline-desk）：三核不相关重仓（伊朗35% + 古巴32% + AI25%）+ 零费做市(8%) + 54h Wave-2 复利
+# 波动率仅单押古巴的 58%，享有 γ=10 平滑度红利 + 二轮复利冲 +$16k~$22k 正面硬刚 #1
+PROFILE_ALPHA_TRI_CORE = StrategyProfile(
+    name="alpha_tri_core",
+    max_single_event_frac=0.25,
+    max_cluster_frac=0.36,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset(),
+    mm_budget_frac=0.08,
+    recycle_legacy=False,
+    anchors={
+        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.25, 1, "alpha"),
+        "us-strike-on-cuba-by-december-31": AnchorSpec("NO", 0.915, 0.25, 2, "alpha"),
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.25, 3, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.960, 0.10, 4, "alpha"),
+        "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.960, 0.07, 5, "alpha"),
+    },
+)
+
+PROFILES: dict[str, StrategyProfile] = {
+    "alpha_no_cuba": PROFILE_ALPHA_NO_CUBA,
+    "alpha_tri_core": PROFILE_ALPHA_TRI_CORE,
 }
+
+# 向后兼容默认锚点引用
+RESEARCH_ANCHORS: dict[str, AnchorSpec] = PROFILE_ALPHA_NO_CUBA.anchors
+
+
+def get_profile(name: str | None) -> StrategyProfile:
+    key = (name or "alpha_no_cuba").strip().lower()
+    if key not in PROFILES:
+        raise ValueError(f"Unknown strategy profile: {key} (expected one of {sorted(PROFILES)})")
+    return PROFILES[key]
 
 
 def classify_theme(slug: str, question: str = "", event_slug: str = "") -> str:
-    """将二元合约映射到相关性主题集群，用于 <=15% 主题集中度风控。"""
+    """将二元合约映射到相关性主题集群，用于主题集中度风控与反古巴隔离。"""
     text = f"{slug} {question} {event_slug}".lower()
     if any(k in text for k in ("cuba", "diaz-canel", "daz-canel", "havana")):
         return "CUBA"
@@ -101,7 +161,7 @@ def classify_theme(slug: str, question: str = "", event_slug: str = "") -> str:
         return "IRAN"
     if any(k in text for k in ("best-ai-model", "best ai model", "lmarena", "openai", "google-have-the-best-ai")):
         return "AI_LEADERBOARD"
-    if any(k in text for k in ("bitcoin", "btc")):
+    if any(k in text for k in ("bitcoin", "btc", "satoshi")):
         return "CRYPTO_BTC"
     if any(k in text for k in ("ethereum", "eth-")):
         return "CRYPTO_ETH"

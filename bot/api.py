@@ -276,7 +276,7 @@ class PredictedClient:
                         except ValueError:
                             pass
                     return None
-                if reason in ("market_disputed", "insufficient_buying_power", "open_order_limit"):
+                if reason in ("market_disputed", "insufficient_buying_power", "open_order_limit", "min_qty", "below_min_qty"):
                     return None
                 raise
         return None

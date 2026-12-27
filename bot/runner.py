@@ -18,7 +18,9 @@ from .config import (
     COMPETITION_SLUG,
     MIN_FILLS_TARGET,
     MIN_TAGGED_SHARE_TARGET,
+    StrategyProfile,
     WINDOW_END,
+    get_profile,
 )
 from .pricing import parse_crypto_contract
 from .strategy import determine_regime, enforce_risk_caps_and_plan, evaluate_opportunities
@@ -72,6 +74,7 @@ def run_cycle(
     ext: ExternalDataClient,
     commit8: str,
     state: dict[str, Any],
+    profile: StrategyProfile,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     now_ts = time.time()
@@ -125,7 +128,7 @@ def run_cycle(
 
     lb_summary = ext.get_leaderboard_summary(own_handle=client.handle)
     regime = determine_regime(now_ts, equity, day_open_equity, lb_summary)
-    opps = evaluate_opportunities(markets, crypto_snaps, now_ts, regime)
+    opps = evaluate_opportunities(markets, crypto_snaps, now_ts, regime, profile=profile)
     actions = enforce_risk_caps_and_plan(
         equity=equity,
         cash=cash,
@@ -138,6 +141,7 @@ def run_cycle(
         window_fills=window_fills,
         state=state,
         now_ts=now_ts,
+        profile=profile,
     )
 
     def next_coid() -> str:
@@ -190,6 +194,7 @@ def run_cycle(
 
     summary = {
         "ts": now_utc.isoformat(),
+        "profile": profile.name,
         "regime": regime,
         "equity": round(equity, 2),
         "cash": round(cash, 2),
@@ -214,7 +219,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Plan actions without placing live orders.")
     parser.add_argument("--poll-sec", type=int, default=int(os.environ.get("POLL_INTERVAL_SEC", "60")))
     parser.add_argument("--state-file", type=str, default=os.environ.get("BOT_STATE_FILE", "state.json"))
+    parser.add_argument("--profile", type=str, default=os.environ.get("BOT_PROFILE", "alpha_no_cuba"))
     args = parser.parse_args(argv)
+    profile = get_profile(args.profile)
 
     api_key = os.environ.get("CT_API_KEY", "").strip()
     commit8 = os.environ.get("RACE_COMMIT8", "").strip().lower()
@@ -239,14 +246,14 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"[{datetime.now(timezone.utc).isoformat()}] Starting {COMPETITION_SLUG} engine "
-        f"(handle={handle or 'unknown'}, commit8={commit8}, poll={args.poll_sec}s, dry_run={args.dry_run}, "
+        f"(handle={handle or 'unknown'}, profile={profile.name}, commit8={commit8}, poll={args.poll_sec}s, dry_run={args.dry_run}, "
         f"fills_target>={MIN_FILLS_TARGET}, tagged_target>={MIN_TAGGED_SHARE_TARGET:.0%})",
         flush=True,
     )
 
     while not _STOP_REQUESTED:
         try:
-            res = run_cycle(client, poly, ext, commit8, state, dry_run=args.dry_run)
+            res = run_cycle(client, poly, ext, commit8, state, profile=profile, dry_run=args.dry_run)
             save_state(state_path, state)
             print(json.dumps(res, ensure_ascii=False), flush=True)
         except Exception as exc:
