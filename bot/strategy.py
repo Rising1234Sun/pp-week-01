@@ -46,6 +46,7 @@ from .config import (
     classify_theme,
 )
 from .pricing import (
+    fair_side_prob_crypto,
     fair_yes_prob_crypto,
     fair_yes_prob_ornn_monthly_avg,
     fractional_kelly_binary,
@@ -202,13 +203,13 @@ def evaluate_opportunities(
                         opps.append(opp)
                 continue
 
-        # 1. 策略 A1：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价（客观现货定价，不受主观事件 24h 振幅拦截）
+        # 1. 策略 A1：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价（双边保守波动率下界，杜绝高 RV 虚增 YES 伪优势）
         # 高 edge 中期错价走高优 quant_crypto；极高确定性深盘口障碍（fair>=0.995 如 BTC $35k NO）走低优安全债填仓
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
-            p_yes = fair_yes_prob_crypto(cspec, snap.spot, t_years, snap.realized_vol_30d, snap.implied_vol_atm)
-            for side, sb, fair_p in (("YES", m.yes, p_yes), ("NO", m.no, 1.0 - p_yes)):
+            for side, sb in (("YES", m.yes), ("NO", m.no)):
+                fair_p = fair_side_prob_crypto(cspec, side, snap.spot, t_years, snap.realized_vol_30d, snap.implied_vol_atm)
                 is_ultra_safe = fair_p >= 0.995 and profile.allow_crypto_bond_filler
                 opp = _build_opp_from_side(
                     m=m,
@@ -222,7 +223,7 @@ def evaluate_opportunities(
                     priority=9 if is_ultra_safe else (2 if fair_p >= 0.94 else 6),
                     risk_tier="bond" if is_ultra_safe else "quant_crypto",
                     source=f"bs_{cspec.payoff_type}_{cspec.asset}_S{snap.spot:.0f}_K{cspec.strike:.0f}",
-                    min_edge=0.003 if is_ultra_safe else 0.012,
+                    min_edge=0.003 if is_ultra_safe else 0.015,
                     min_ann_yield=0.35 if is_ultra_safe else 1.20,
                 )
                 if opp is not None:
@@ -436,6 +437,7 @@ def enforce_risk_caps_and_plan(
             open_sell_orders_by_sym.setdefault(str(o.get("symbol") or ""), []).append(o)
 
     stop_strikes: dict[str, int] = state.setdefault("stop_strikes", {})
+    stopped_until: dict[str, float] = state.setdefault("stopped_until", {})
     legacy_exit_started: dict[str, float] = state.setdefault("legacy_exit_started", {})
     reprice_ts_map: dict[str, float] = state.setdefault("last_reprice_at", {})
     first_quoted_map: dict[str, float] = state.setdefault("first_quoted_at", {})
@@ -634,14 +636,14 @@ def enforce_risk_caps_and_plan(
                     )
                     continue
 
-        # 2c. 加密货币实时障碍逼近预警止损
+        # 2c. 加密货币实时障碍逼近预警止损（严格使用双边保守概率，并设置 6 小时止损冷却防反复拉锯）
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
             days_left = max(0.05, (m.end_ts - now_ts) / 86400.0)
-            p_yes = fair_yes_prob_crypto(cspec, snap.spot, days_left / 365.0, snap.realized_vol_30d, snap.implied_vol_atm)
-            fair_side = p_yes if side_name == "YES" else (1.0 - p_yes)
+            fair_side = fair_side_prob_crypto(cspec, side_name, snap.spot, days_left / 365.0, snap.realized_vol_30d, snap.implied_vol_atm)
             if fair_side < sb.best_bid - 0.015:
+                stopped_until[sym] = now_ts + 6 * 3600.0
                 actions.append(
                     PlannedAction(
                         kind="SELL_MARKET",
@@ -654,11 +656,12 @@ def enforce_risk_caps_and_plan(
                 )
                 continue
 
-        # 2d. 突发基本面恶化双确认止损（防薄盘口毛刺）
+        # 2d. 突发基本面恶化双确认止损（防薄盘口毛刺，并设置 6 小时止损冷却防反复割肉重买）
         if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - STOP_LOSS_DROP_FRAC):
             stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
             if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
                 stop_strikes[sym] = 0
+                stopped_until[sym] = now_ts + 6 * 3600.0
                 actions.append(
                     PlannedAction(
                         kind="SELL_MARKET",
@@ -733,6 +736,9 @@ def enforce_risk_caps_and_plan(
         if opp is None and not is_mm:
             should_cancel = True
             cancel_reason = "no_longer_qualified"
+        elif now_ts < float(stopped_until.get(sym, 0.0)):
+            should_cancel = True
+            cancel_reason = "stop_loss_cooldown"
         elif is_mm:
             m_mm, sb_mm = mm_symbols[sym]
             tick_mm = float(sb_mm.price_increment)
@@ -862,6 +868,8 @@ def enforce_risk_caps_and_plan(
     for opp in opportunities:
         if kept_open_count >= MAX_OPEN_ORDERS:
             break
+        if now_ts < float(stopped_until.get(opp.symbol, 0.0)):
+            continue
 
         existing_open = open_buy_orders_by_sym.get(opp.symbol, [])
         single_event_cap_usd = equity * min(opp.target_frac, profile.max_single_event_frac)

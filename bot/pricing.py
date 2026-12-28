@@ -195,7 +195,7 @@ def fair_yes_prob_crypto(
     realized_vol: float,
     implied_vol: float | None = None,
 ) -> float:
-    """综合已实现波动率与期权隐含波动率，加入厚尾保守系数计算 YES 理论概率。"""
+    """综合已实现波动率与期权隐含波动率，加入厚尾保守系数计算 YES 理论概率（偏高波上界，用于 NO 侧保守评估）。"""
     base_vol = realized_vol
     if implied_vol is not None and implied_vol > 0.05:
         base_vol = max(realized_vol, implied_vol)
@@ -211,6 +211,35 @@ def fair_yes_prob_crypto(
         # 叠加极小尾部跳跃下限，避免过度自信
         return max(0.0005, min(0.9995, p))
     return max(0.0005, min(0.9995, bs_digital_prob(spot, spec.strike, t_years, eff_vol, spec.direction)))
+
+
+def fair_side_prob_crypto(
+    spec: CryptoContractSpec,
+    side: str,
+    spot: float,
+    t_years: float,
+    realized_vol: float,
+    implied_vol: float | None = None,
+) -> float:
+    """双边保守概率下界：买 YES（做多波动率）取低波下界，买 NO（做空波动率）取高波上界，杜绝高 RV 虚增 YES 伪优势。"""
+    vols = [realized_vol]
+    if implied_vol is not None and implied_vol > 0.05:
+        vols.append(implied_vol)
+    vol_hi = min(2.2, max(0.25, max(vols) * 1.12))
+    vol_lo = min(2.2, max(0.20, min(vols) * 0.92))
+
+    if spec.payoff_type == "barrier":
+        if (spec.direction == "down" and spot <= spec.strike) or (spec.direction == "up" and spot >= spec.strike):
+            return 1.0 if side == "YES" else 0.0
+        p_yes_lo = max(0.0005, min(0.9995, gbm_barrier_touch_prob(spot, spec.strike, t_years, vol_lo)))
+        p_yes_hi = max(0.0005, min(0.9995, gbm_barrier_touch_prob(spot, spec.strike, t_years, vol_hi)))
+        return p_yes_lo if side == "YES" else (1.0 - p_yes_hi)
+
+    p_lo = max(0.0005, min(0.9995, bs_digital_prob(spot, spec.strike, t_years, vol_lo, spec.direction)))
+    p_hi = max(0.0005, min(0.9995, bs_digital_prob(spot, spec.strike, t_years, vol_hi, spec.direction)))
+    if side == "YES":
+        return min(p_lo, p_hi)
+    return min(1.0 - p_lo, 1.0 - p_hi)
 
 
 def taker_fee_per_share(price: float) -> float:

@@ -484,7 +484,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         )
         self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "big_thin" and a.reason == "vwap_depth_thinned" for a in acts_thin_cancel))
 
-        # 5. 轨道 E (alpha_vwap_no_cuba) 严格零古巴敞口 + 客观加密障碍期权不受主观 24h 异动熔断误伤
+        # 5. 轨道 E (alpha_vwap_no_cuba) 严格零古巴敞口 + 双边保守波动率杜绝高 RV 虚增 YES 伪优势 + 止损后 6h 冷却防拉锯
         m_btc_shock = make_market(
             "will-bitcoin-dip-to-47pt5k-in-december-2026",
             "Will Bitcoin dip to $47,500 in December?",
@@ -492,10 +492,34 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             desc="Binance 1 minute candle Low",
             yes_bids=((0.89, 15000.0), (0.88, 10000.0)),
         )
-        btc_snap = {"BTC": CryptoVolSnapshot(spot=47750.0, realized_vol_30d=0.89, implied_vol_atm=0.59)}
-        opps_e = evaluate_opportunities([m_thin_iran, m_deep_cuba, m_btc_shock], btc_snap, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_VWAP_NO_CUBA)
+        # 现货仅距 47500 约 0.5% 且 IV=59% 即使按低波下界仍 >92%，应捕捉；若现货涨回 48400 则低波下界 <75% 自动拒绝防虚增
+        btc_near = {"BTC": CryptoVolSnapshot(spot=47650.0, realized_vol_30d=0.89, implied_vol_atm=0.59)}
+        opps_e = evaluate_opportunities([m_thin_iran, m_deep_cuba, m_btc_shock], btc_near, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_VWAP_NO_CUBA)
         self.assertTrue(all(o.theme != "CUBA" for o in opps_e))
         self.assertTrue(any(o.slug == m_btc_shock.slug and o.side == "YES" for o in opps_e))
+
+        btc_far = {"BTC": CryptoVolSnapshot(spot=48400.0, realized_vol_30d=0.89, implied_vol_atm=0.59)}
+        m_btc_trap = make_market(
+            "will-bitcoin-dip-to-47pt5k-in-december-2026",
+            "Will Bitcoin dip to $47,500 in December?",
+            0.74, 0.75, 0.25, 0.26, tick="0.01", vol_24h=60_000.0, one_day_change=0.25,
+            desc="Binance 1 minute candle Low",
+            yes_bids=((0.74, 15000.0),),
+        )
+        opps_trap = evaluate_opportunities([m_btc_trap], btc_far, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_VWAP_NO_CUBA)
+        self.assertEqual(opps_trap, [])
+
+        # 止损冷却期内严禁立刻重买并撤销挂单
+        acts_cd = enforce_risk_caps_and_plan(
+            equity=100_000.0, cash=90_000.0, positions={},
+            open_orders=[{"id": "o_cd", "symbol": m_btc_shock.yes.symbol, "side": "buy", "qty": "500", "filled_qty": "0", "limit_price": "0.89"}],
+            markets=[m_btc_shock], opportunities=opps_e, crypto_snaps=btc_near,
+            regime="DEPLOY", window_fills=20,
+            state={"stopped_until": {m_btc_shock.yes.symbol: self.now_ts + 3600.0}},
+            now_ts=self.now_ts, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "o_cd" and a.reason == "stop_loss_cooldown" for a in acts_cd))
+        self.assertFalse(any(a.kind == "BUY_LIMIT" and a.symbol == m_btc_shock.yes.symbol for a in acts_cd))
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
