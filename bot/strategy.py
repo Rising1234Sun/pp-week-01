@@ -167,8 +167,6 @@ def evaluate_opportunities(
             continue
         if m.volume_24h < MIN_24H_VOLUME_USD:
             continue
-        if m.one_day_change is not None and abs(m.one_day_change) > MAX_24H_SHOCK_ABS:
-            continue
 
         theme = classify_theme(m.slug, m.question, m.event_slug)
         if theme in profile.excluded_themes:
@@ -177,7 +175,7 @@ def evaluate_opportunities(
         days_left = max(0.25, (m.end_ts - now_ts) / 86400.0)
         t_years = days_left / 365.0
 
-        # 0. 策略 A2：Ornn 官方 GPU 月均租金指数实时闭式定量定价（最高优先级：客观预言机真实数据错价）
+        # 0. 策略 A2：Ornn 官方 GPU 月均租金指数实时闭式定量定价（客观预言机直通，不受主观事件 24h 振幅拦截）
         ospec = parse_ornn_avg_contract(m.question)
         if ospec is not None and ospec.gpu in ornn_map:
             ym_prefix = f"{ospec.year:04d}-{ospec.month:02d}-"
@@ -204,7 +202,7 @@ def evaluate_opportunities(
                         opps.append(opp)
                 continue
 
-        # 1. 策略 A1：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价
+        # 1. 策略 A1：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价（客观现货定价，不受主观事件 24h 振幅拦截）
         # 高 edge 中期错价走高优 quant_crypto；极高确定性深盘口障碍（fair>=0.995 如 BTC $35k NO）走低优安全债填仓
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None and cspec.asset in crypto_snaps:
@@ -229,6 +227,10 @@ def evaluate_opportunities(
                 )
                 if opp is not None:
                     opps.append(opp)
+            continue
+
+        # 非客观预言机的主观/地缘合约仍严格执行 24h 异动熔断（防突发争议与情绪踩踏）
+        if m.one_day_change is not None and abs(m.one_day_change) > MAX_24H_SHOCK_ABS:
             continue
 
         # 2. 策略 B1：当前轨道（A 零古巴 / B 三核重仓）核定高 EV 核心锚点
@@ -925,8 +927,8 @@ def enforce_risk_caps_and_plan(
                     reprice_ts_map[opp.symbol] = now_ts
                 continue
 
-            # 若尚有充足补仓空间（如单笔18%拆单后的第二笔7%补满25%，或回收旧仓释放现金），保留原队首优先权并追加第二笔被动单
-            if len(existing_open) >= 2 or topup_usd < max(1000.0, equity * 0.02):
+            # 若尚有充足补仓空间（如深度扩宽或拆单补满），保留原队首优先权并允许最多 3 笔被动单
+            if len(existing_open) >= 3 or topup_usd < max(1000.0, equity * 0.02):
                 continue
 
         if avail_cash < MIN_ORDER_NOTIONAL_USD or total_deployed >= max_deploy_usd - MIN_ORDER_NOTIONAL_USD:

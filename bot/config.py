@@ -202,15 +202,15 @@ PROFILE_ALPHA_VWAP_CORE = StrategyProfile(
     },
 )
 
-# 轨道 E（V6 零古巴 VWAP 免疫对冲号 spruceline-desk）：
-# 0% 古巴敞口 + 全盘 CLOB VWAP 深度硬盾（若美军打击古巴击穿前8名全仓古巴盘，零回撤直取全球 #1！）
+# 轨道 E（V7 零古巴 VWAP 免疫冠军主力 spruceline-desk）：
+# 0% 古巴敞口 + 全盘 CLOB VWAP 深度硬盾 + 客观加密/算力预言机直通 + 非古巴深盘满载复利
 PROFILE_ALPHA_VWAP_NO_CUBA = StrategyProfile(
     name="alpha_vwap_no_cuba",
     max_single_event_frac=0.24,
-    max_cluster_frac=0.32,
+    max_cluster_frac=0.34,
     max_total_deploy_frac=0.96,
     excluded_themes=frozenset({"CUBA"}),
-    mm_budget_frac=0.28,
+    mm_budget_frac=0.20,
     recycle_legacy=False,
     passive_only=True,
     mm_per_symbol_frac=0.08,
@@ -219,13 +219,16 @@ PROFILE_ALPHA_VWAP_NO_CUBA = StrategyProfile(
     max_vwap_slip_bond=0.005,
     allow_crypto_bond_filler=True,
     anchors={
-        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.20, 2, "alpha"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.22, 2, "alpha"),
         "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.18, 3, "alpha"),
         "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.18, 3, "alpha"),
         "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.15, 4, "alpha"),
-        "putin-out-before-2027-346": AnchorSpec("NO", 0.9985, 0.15, 10, "bond"),
-        "will-the-us-invade-iran-before-2027": AnchorSpec("NO", 0.9985, 0.15, 11, "bond"),
-        "jensen-huang-announced-resignation-or-removal-again-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.12, 12, "bond"),
+        "russia-x-ukraine-ceasefire-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.14, 10, "bond"),
+        "putin-out-before-2027-346": AnchorSpec("NO", 0.9988, 0.14, 11, "bond"),
+        "will-the-us-invade-iran-before-2027": AnchorSpec("NO", 0.9988, 0.14, 11, "bond"),
+        "will-china-invade-taiwan-before-2027": AnchorSpec("NO", 0.9990, 0.12, 12, "bond"),
+        "clarity-act-signed-into-law-in-2026": AnchorSpec("NO", 0.9990, 0.10, 12, "bond"),
+        "jensen-huang-announced-resignation-or-removal-again-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.10, 13, "bond"),
     },
 )
 

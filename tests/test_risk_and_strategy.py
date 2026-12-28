@@ -484,9 +484,18 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         )
         self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "big_thin" and a.reason == "vwap_depth_thinned" for a in acts_thin_cancel))
 
-        # 5. 轨道 E (alpha_vwap_no_cuba) 严格零古巴敞口
-        opps_e = evaluate_opportunities([m_thin_iran, m_deep_cuba], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_VWAP_NO_CUBA)
+        # 5. 轨道 E (alpha_vwap_no_cuba) 严格零古巴敞口 + 客观加密障碍期权不受主观 24h 异动熔断误伤
+        m_btc_shock = make_market(
+            "will-bitcoin-dip-to-47pt5k-in-december-2026",
+            "Will Bitcoin dip to $47,500 in December?",
+            0.89, 0.90, 0.10, 0.11, tick="0.01", vol_24h=60_000.0, one_day_change=0.32,
+            desc="Binance 1 minute candle Low",
+            yes_bids=((0.89, 15000.0), (0.88, 10000.0)),
+        )
+        btc_snap = {"BTC": CryptoVolSnapshot(spot=47750.0, realized_vol_30d=0.89, implied_vol_atm=0.59)}
+        opps_e = evaluate_opportunities([m_thin_iran, m_deep_cuba, m_btc_shock], btc_snap, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_VWAP_NO_CUBA)
         self.assertTrue(all(o.theme != "CUBA" for o in opps_e))
+        self.assertTrue(any(o.slug == m_btc_shock.slug and o.side == "YES" for o in opps_e))
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
