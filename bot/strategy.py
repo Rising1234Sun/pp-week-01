@@ -121,6 +121,9 @@ def determine_regime(
     p2_mppm = (lb_summary.get("p2") or {}).get("mppm") or 0.0
     top_profit = float(lb_summary.get("live_top_max_profit") or 0.0)
     own_profit = equity - 100_000.0
+    # 若杠杆/凸性轨道一击大胜（盈利 >= +$35,000）直接切入防守态锁住盈利，杜绝盈利回吐
+    if own_profit >= 35_000.0:
+        return "DEFEND_LEAD"
     # 严防滞后 dev 榜误锁：必须官方排名 #1 且实时净利领先第二名/榜首 >= 15% 且盈利 > $10,000 才切入防守锁盈
     if own_rank == 1 and own_mppm > max(4.0, p2_mppm * 1.15) and own_profit > max(10_000.0, top_profit * 1.10):
         return "DEFEND_LEAD"
@@ -175,6 +178,30 @@ def evaluate_opportunities(
 
         days_left = max(0.25, (m.end_ts - now_ts) / 86400.0)
         t_years = days_left / 365.0
+
+        # 0-pre. 显式非对称正 EV 凸性锚点（仅在 convex_barbell 轨道配置，优先于保守波动率/Ornn 拦截）
+        explicit_anchor = profile.anchors.get(m.slug)
+        if explicit_anchor is not None and explicit_anchor.risk_tier == "convex":
+            if regime == "DEPLOY":
+                sb = m.yes if explicit_anchor.side == "YES" else m.no
+                opp = _build_opp_from_side(
+                    m=m,
+                    theme=theme,
+                    side=explicit_anchor.side,
+                    sb=sb,
+                    fair_prob=explicit_anchor.fair_prob,
+                    days_left=days_left,
+                    base_cap=min(explicit_anchor.target_frac, profile.max_single_event_frac),
+                    max_event_cap=profile.max_single_event_frac,
+                    priority=explicit_anchor.priority,
+                    risk_tier="convex",
+                    source=f"{profile.name}_convex",
+                    min_edge=0.008,
+                    min_ann_yield=1.00,
+                )
+                if opp is not None:
+                    opps.append(opp)
+            continue
 
         # 0. 策略 A2：Ornn 官方 GPU 月均租金指数实时闭式定量定价（客观预言机直通，不受主观事件 24h 振幅拦截）
         ospec = parse_ornn_avg_contract(m.question)
@@ -314,6 +341,40 @@ def _build_opp_from_side(
     spread = sb.best_ask - sb.best_bid
     if spread > MAX_ENTRY_SPREAD or spread < 0.0:
         return None
+    if risk_tier == "convex":
+        if fair_prob < 0.05 or sb.best_ask > 0.35:
+            return None
+        max_entry = min(0.35, fair_prob * 0.80)
+        px_str = passive_buy_price(sb.best_bid, sb.best_ask, sb.price_increment, max_price=max_entry)
+        if px_str is None:
+            return None
+        p_entry = float(px_str)
+        edge = fair_prob - p_entry
+        if edge < min_edge or fair_prob < p_entry * 1.25:
+            return None
+        yld = (1.0 - p_entry) / max(1e-6, p_entry)
+        ann_yld = yld * (365.0 / days_left)
+        target_frac = min(base_cap, max_event_cap)
+        return Opportunity(
+            slug=m.slug,
+            question=m.question,
+            theme=theme,
+            side=side,
+            symbol=sb.symbol,
+            price_increment=sb.price_increment,
+            best_bid=sb.best_bid,
+            best_ask=sb.best_ask,
+            passive_price=p_entry,
+            fair_prob=fair_prob,
+            edge=edge,
+            ann_yield=ann_yld,
+            days_left=days_left,
+            target_frac=target_frac,
+            priority=priority,
+            risk_tier=risk_tier,
+            source=source,
+        )
+
     if fair_prob < 0.86:
         return None
 
@@ -375,7 +436,8 @@ def _mm_target_bid_price(sb: SideBook) -> str | None:
 
 def _anchor_passive_buy_price(opp: Opportunity, passive_only: bool) -> str | None:
     """计算核心锚点零费买单价：严格 < best_ask（0% Maker 手续费），紧贴盘口上方抢占首笔回踩成交。"""
-    return passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=opp.fair_prob - MIN_NET_EDGE_PASSIVE)
+    cap = min(0.35, opp.fair_prob * 0.80) if opp.risk_tier == "convex" else (opp.fair_prob - MIN_NET_EDGE_PASSIVE)
+    return passive_buy_price(opp.best_bid, opp.best_ask, opp.price_increment, max_price=cap)
 
 
 def _vwap_depth_cap_usd(sb: SideBook | None, max_slip_frac: float, safety_factor: float = 0.85) -> float | None:
@@ -442,12 +504,33 @@ def enforce_risk_caps_and_plan(
     reprice_ts_map: dict[str, float] = state.setdefault("last_reprice_at", {})
     first_quoted_map: dict[str, float] = state.setdefault("first_quoted_at", {})
 
-    # 2. 持仓巡检：遗留旧仓回收 / 做市库存止盈卖单 / 双确认止损 / 提前收敛止盈
+    # 2. 持仓巡检：close_only 紧急止损兜底 / 遗留旧仓回收 / 做市库存止盈卖单 / 双确认止损 / 提前收敛止盈
     for sym, pos in positions.items():
         if pos.qty <= 0.0:
             continue
         info = market_by_sym.get(sym)
         if not info:
+            # 平台切为 close_only 后标的会从开放列表消失：若实盘标价跌穿均价 28%（且非低价凸性期权），仍执行双确认紧急止损兜底
+            if pos.avg_cost >= 0.45 and pos.mark_price is not None and pos.mark_price <= pos.avg_cost * 0.72:
+                stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
+                if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
+                    stop_strikes[sym] = 0
+                    stopped_until[sym] = now_ts + 6 * 3600.0
+                    for so in open_sell_orders_by_sym.get(sym, []):
+                        if so.get("id"):
+                            actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="close_only_stop_cancel", order_id=str(so["id"])))
+                    actions.append(
+                        PlannedAction(
+                            kind="SELL_MARKET",
+                            symbol=sym,
+                            reason=f"close_only_emergency_stop_avg_{pos.avg_cost:.3f}_mk_{pos.mark_price:.3f}",
+                            qty=pos.qty,
+                            est_price=pos.mark_price,
+                            exact_qty_text=pos.qty_text,
+                        )
+                    )
+            else:
+                stop_strikes[sym] = 0
             continue
         m, sb, side_name = info
         if sb.best_bid is None or sb.best_ask is None:
@@ -483,11 +566,11 @@ def enforce_risk_caps_and_plan(
                 stop_strikes[sym] = 0
 
             tick_f = float(sb.price_increment)
-            # 逆向选择保护：若买盘中价跌破均价 3%，将止盈目标降至保本附近优先回收现金
+            # 逆向选择保护：若买盘中价跌破均价 3%，将止盈目标降至保本附近优先回收现金（扣除浮点微误差防 0.900001 向上进位至 0.91）
             if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - MM_ADVERSE_BREAKEVEN_FRAC):
-                min_tp = max(pos.avg_cost, sb.best_bid + tick_f)
+                min_tp = max(pos.avg_cost - 1e-4, sb.best_bid + tick_f)
             else:
-                min_tp = max(pos.avg_cost + max(tick_f, 0.004), sb.best_bid + tick_f)
+                min_tp = max(pos.avg_cost + max(tick_f, 0.004) - 1e-4, sb.best_bid + tick_f)
             sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=min_tp)
             if not sell_px:
                 continue
@@ -656,8 +739,8 @@ def enforce_risk_caps_and_plan(
                 )
                 continue
 
-        # 2d. 突发基本面恶化双确认止损（防薄盘口毛刺，并设置 6 小时止损冷却防反复割肉重买）
-        if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - STOP_LOSS_DROP_FRAC):
+        # 2d. 突发基本面恶化双确认止损（低价凸性期权 avg<0.45 持有博弈赔率不按 12% 噪点误止损；核心高胜率仓位跌超 12% 双确认止损并 6h 冷却）
+        if pos.avg_cost >= 0.45 and mid_px <= pos.avg_cost * (1.0 - STOP_LOSS_DROP_FRAC):
             stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
             if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
                 stop_strikes[sym] = 0
@@ -676,8 +759,22 @@ def enforce_risk_caps_and_plan(
         else:
             stop_strikes[sym] = 0
 
-        # 2e. 提前收敛零费被动止盈轮动
-        if pos.avg_cost > 0.0 and pos.avg_cost < 0.95 and sb.best_bid >= EARLY_TAKE_PROFIT_BID:
+        # 2e. 提前收敛零费被动止盈轮动（含低价凸性期权翻数倍涨至 0.72+ 时落袋锁利）
+        if pos.avg_cost > 0.0 and pos.avg_cost < 0.35 and sb.best_bid >= 0.72 and not has_open_sell:
+            sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=sb.best_bid + float(sb.price_increment))
+            if sell_px:
+                actions.append(
+                    PlannedAction(
+                        kind="SELL_LIMIT",
+                        symbol=sym,
+                        reason=f"convex_home_run_tp_avg_{pos.avg_cost:.3f}_bid_{sb.best_bid:.3f}",
+                        qty=pos.qty,
+                        limit_price=sell_px,
+                        est_price=float(sell_px),
+                        exact_qty_text=pos.qty_text,
+                    )
+                )
+        elif pos.avg_cost > 0.0 and pos.avg_cost < 0.95 and sb.best_bid >= EARLY_TAKE_PROFIT_BID:
             captured = (sb.best_bid - pos.avg_cost) / max(1e-6, 1.0 - pos.avg_cost)
             if captured >= EARLY_TP_MIN_CAPTURE and not has_open_sell:
                 sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=EARLY_TAKE_PROFIT_BID)
@@ -745,7 +842,10 @@ def enforce_risk_caps_and_plan(
             target_mm_str = _mm_target_bid_price(sb_mm)
             mm_vcap = _vwap_depth_cap_usd(sb_mm, profile.max_vwap_slip_bond, safety_factor=0.80)
             held_mm_usd = positions[sym].cost_basis if sym in positions else 0.0
-            if regime != "DEPLOY" or target_mm_str is None:
+            if profile.mm_budget_frac <= 0.0:
+                should_cancel = True
+                cancel_reason = "mm_disabled"
+            elif regime != "DEPLOY" or target_mm_str is None:
                 should_cancel = True
                 cancel_reason = "mm_pause_regime"
             elif mm_vcap is not None and (held_mm_usd + rem_qty * lp) > max(mm_vcap * 1.15, MIN_ORDER_NOTIONAL_USD):
@@ -764,9 +864,19 @@ def enforce_risk_caps_and_plan(
             last_rp = reprice_ts_map.get(sym, 0.0)
             opp_sb = market_by_sym[sym][1] if sym in market_by_sym else None
             opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
-            opp_vcap = _vwap_depth_cap_usd(opp_sb, opp_slip)
-            held_opp_usd = positions[sym].cost_basis if sym in positions else 0.0
-            if lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
+            opp_vcap = None if opp.risk_tier == "convex" else _vwap_depth_cap_usd(opp_sb, opp_slip)
+            held_pos = positions.get(sym)
+            held_opp_usd = held_pos.cost_basis if held_pos else 0.0
+            falling_knife = (
+                opp.risk_tier == "alpha"
+                and held_pos is not None
+                and held_pos.avg_cost >= 0.45
+                and opp.best_bid <= held_pos.avg_cost * 0.93
+            )
+            if falling_knife:
+                should_cancel = True
+                cancel_reason = "anchor_falling_knife"
+            elif lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
                 should_cancel = True
                 cancel_reason = "above_fair_cap"
             elif opp_vcap is not None and (held_opp_usd + rem_qty * lp) > max(opp_vcap * 1.15, MIN_ORDER_NOTIONAL_USD):
@@ -872,10 +982,18 @@ def enforce_risk_caps_and_plan(
             continue
 
         existing_open = open_buy_orders_by_sym.get(opp.symbol, [])
+        held_pos_new = positions.get(opp.symbol)
+        if (
+            opp.risk_tier == "alpha"
+            and held_pos_new is not None
+            and held_pos_new.avg_cost >= 0.45
+            and opp.best_bid <= held_pos_new.avg_cost * 0.93
+        ):
+            continue
         single_event_cap_usd = equity * min(opp.target_frac, profile.max_single_event_frac)
         opp_sb = market_by_sym[opp.symbol][1] if opp.symbol in market_by_sym else None
         opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
-        opp_vcap = _vwap_depth_cap_usd(opp_sb, opp_slip)
+        opp_vcap = None if opp.risk_tier == "convex" else _vwap_depth_cap_usd(opp_sb, opp_slip)
         if opp_vcap is not None:
             single_event_cap_usd = min(single_event_cap_usd, opp_vcap)
         cluster_cap_usd = equity * profile.max_cluster_frac

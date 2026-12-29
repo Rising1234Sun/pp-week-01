@@ -202,15 +202,15 @@ PROFILE_ALPHA_VWAP_CORE = StrategyProfile(
     },
 )
 
-# 轨道 E（V7 零古巴 VWAP 免疫冠军主力 spruceline-desk）：
-# 0% 古巴敞口 + 全盘 CLOB VWAP 深度硬盾 + 客观加密/算力预言机直通 + 非古巴深盘满载复利
+# 轨道 E（V9 零古巴 VWAP 免疫旗舰主号 spruceline-desk）：
+# 0% 古巴敞口 + 全盘 CLOB VWAP 深度硬盾 + 停用远期 MM 杂音（仅被动回收现有 MM 库存）+ 12/31 高胜率深盘满载 + Wave-2 接力
 PROFILE_ALPHA_VWAP_NO_CUBA = StrategyProfile(
     name="alpha_vwap_no_cuba",
     max_single_event_frac=0.24,
-    max_cluster_frac=0.34,
+    max_cluster_frac=0.36,
     max_total_deploy_frac=0.96,
     excluded_themes=frozenset({"CUBA"}),
-    mm_budget_frac=0.20,
+    mm_budget_frac=0.0,
     recycle_legacy=False,
     passive_only=True,
     mm_per_symbol_frac=0.08,
@@ -219,16 +219,73 @@ PROFILE_ALPHA_VWAP_NO_CUBA = StrategyProfile(
     max_vwap_slip_bond=0.005,
     allow_crypto_bond_filler=True,
     anchors={
-        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.968, 0.22, 2, "alpha"),
-        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.968, 0.18, 3, "alpha"),
-        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.955, 0.18, 3, "alpha"),
-        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.15, 4, "alpha"),
-        "russia-x-ukraine-ceasefire-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.14, 10, "bond"),
-        "putin-out-before-2027-346": AnchorSpec("NO", 0.9988, 0.14, 11, "bond"),
-        "will-the-us-invade-iran-before-2027": AnchorSpec("NO", 0.9988, 0.14, 11, "bond"),
-        "will-china-invade-taiwan-before-2027": AnchorSpec("NO", 0.9990, 0.12, 12, "bond"),
-        "clarity-act-signed-into-law-in-2026": AnchorSpec("NO", 0.9990, 0.10, 12, "bond"),
-        "jensen-huang-announced-resignation-or-removal-again-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.10, 13, "bond"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.988, 0.24, 2, "alpha"),
+        "will-xai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.996, 0.18, 3, "alpha"),
+        "will-anthropic-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.9975, 0.14, 4, "alpha"),
+        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130": AnchorSpec("YES", 0.925, 0.10, 5, "alpha"),
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.935, 0.08, 6, "alpha"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.930, 0.06, 6, "alpha"),
+        "russia-x-ukraine-ceasefire-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.12, 10, "bond"),
+        "bab-el-mandeb-strait-effectively-closed-by-december-31-983-117-222-252": AnchorSpec("NO", 0.9988, 0.10, 11, "bond"),
+        "will-delcy-rodrguez-be-the-leader-of-venezuela-end-of-2026": AnchorSpec("NO", 0.9985, 0.10, 11, "bond"),
+        "will-the-us-invade-iran-before-2027": AnchorSpec("NO", 0.9988, 0.10, 12, "bond"),
+    },
+)
+
+# 轨道 F（V9 零拖累深盘冲刺号 birchline-desk）：
+# 12/29 全新 $100k 起跑（零历史回撤拖累、零远期 2027 MM 杂音），100% 聚焦 12/31 深盘口收敛 + Wave-2 接力
+PROFILE_ALPHA_CLEAN_SPRINT = StrategyProfile(
+    name="alpha_clean_sprint",
+    max_single_event_frac=0.22,
+    max_cluster_frac=0.36,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset(),
+    mm_budget_frac=0.0,
+    recycle_legacy=False,
+    passive_only=True,
+    mm_per_symbol_frac=0.0,
+    mm_cluster_cap_frac=0.0,
+    max_vwap_slip_alpha=0.008,
+    max_vwap_slip_bond=0.004,
+    allow_crypto_bond_filler=False,
+    anchors={
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.988, 0.20, 2, "alpha"),
+        "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.982, 0.14, 3, "alpha"),
+        "cuban-regime-falls-in-2026": AnchorSpec("NO", 0.993, 0.12, 4, "alpha"),
+        "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.978, 0.08, 4, "alpha"),
+        "will-xai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.996, 0.15, 5, "alpha"),
+        "will-anthropic-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.9975, 0.10, 6, "alpha"),
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.935, 0.05, 7, "alpha"),
+        "russia-x-ukraine-ceasefire-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.10, 10, "bond"),
+        "bab-el-mandeb-strait-effectively-closed-by-december-31-983-117-222-252": AnchorSpec("NO", 0.9988, 0.08, 11, "bond"),
+    },
+)
+
+# 轨道 G（V9 科学杠铃冲前三号 hemlockline-desk）：
+# 50% 深盘 12/31 确定性底仓 + 50% 数学正 EV 非对称尾部（BTC 89% 实际波动率 vs 57% 隐含波动率 + Ornn H200 均值反弹 + AI/古巴反向对冲）
+PROFILE_ALPHA_CONVEX_BARBELL = StrategyProfile(
+    name="alpha_convex_barbell",
+    max_single_event_frac=0.22,
+    max_cluster_frac=0.45,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset(),
+    mm_budget_frac=0.0,
+    recycle_legacy=False,
+    passive_only=True,
+    mm_per_symbol_frac=0.0,
+    mm_cluster_cap_frac=0.0,
+    max_vwap_slip_alpha=0.010,
+    max_vwap_slip_bond=0.005,
+    allow_crypto_bond_filler=False,
+    anchors={
+        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.32, 0.18, 1, "convex"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.22, 0.12, 2, "convex"),
+        "will-the-us-invade-cuba-in-2026": AnchorSpec("YES", 0.075, 0.08, 3, "convex"),
+        "will-bitcoin-reach-55k-in-december-2026": AnchorSpec("YES", 0.10, 0.06, 4, "convex"),
+        "h200-average-rental-price-in-december-2026-above-5pt50": AnchorSpec("YES", 0.10, 0.06, 4, "convex"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.988, 0.18, 6, "alpha"),
+        "will-xai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.996, 0.16, 7, "alpha"),
+        "will-anthropic-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.9975, 0.16, 8, "alpha"),
     },
 )
 
@@ -238,6 +295,8 @@ PROFILES: dict[str, StrategyProfile] = {
     "alpha_quant_mm": PROFILE_ALPHA_QUANT_MM,
     "alpha_vwap_core": PROFILE_ALPHA_VWAP_CORE,
     "alpha_vwap_no_cuba": PROFILE_ALPHA_VWAP_NO_CUBA,
+    "alpha_clean_sprint": PROFILE_ALPHA_CLEAN_SPRINT,
+    "alpha_convex_barbell": PROFILE_ALPHA_CONVEX_BARBELL,
 }
 
 # 向后兼容默认锚点引用

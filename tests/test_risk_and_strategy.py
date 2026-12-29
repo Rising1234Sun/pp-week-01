@@ -12,6 +12,8 @@ import unittest
 from bot.api import BinaryMarket, CryptoVolSnapshot, Position, PredictedClient, SideBook, max_safe_usd_for_vwap_slip
 from bot.config import (
     MAX_SINGLE_ORDER_FRAC,
+    PROFILE_ALPHA_CLEAN_SPRINT,
+    PROFILE_ALPHA_CONVEX_BARBELL,
     PROFILE_ALPHA_NO_CUBA,
     PROFILE_ALPHA_QUANT_MM,
     PROFILE_ALPHA_TRI_CORE,
@@ -30,7 +32,7 @@ from bot.pricing import (
     taker_fee_per_share,
 )
 from bot.runner import check_paginated_compliance
-from bot.strategy import detect_dual_leg_arbs, enforce_risk_caps_and_plan, evaluate_opportunities
+from bot.strategy import detect_dual_leg_arbs, determine_regime, enforce_risk_caps_and_plan, evaluate_opportunities
 
 
 def make_market(
@@ -520,6 +522,77 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         )
         self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "o_cd" and a.reason == "stop_loss_cooldown" for a in acts_cd))
         self.assertFalse(any(a.kind == "BUY_LIMIT" and a.symbol == m_btc_shock.yes.symbol for a in acts_cd))
+
+    def test_v9_close_only_stop_mm_disable_and_convex_barbell(self) -> None:
+        """硬断言 V9：close_only 双确认兜底止损 + 禁用 MM 自动撤买单并保本下调卖单 + 防接飞刀 + 轨道 F/G 行为正确。"""
+        # 1. close_only 持仓从开放合约消失后，跌破 72% 连续两周期触发紧急止损
+        st: dict = {}
+        pos_co = Position("CLOSE_ONLY_AI_YES.POLYMARKET", 1000.0, "1000", 0.90, 900.0, 0.62, 620.0, -280.0)
+        a1 = enforce_risk_caps_and_plan(
+            equity=99_000.0, cash=90_000.0, positions={pos_co.symbol: pos_co}, open_orders=[],
+            markets=[], opportunities=[], crypto_snaps={}, regime="DEPLOY", window_fills=20,
+            state=st, now_ts=self.now_ts, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
+        )
+        self.assertEqual(a1, [])
+        a2 = enforce_risk_caps_and_plan(
+            equity=99_000.0, cash=90_000.0, positions={pos_co.symbol: pos_co}, open_orders=[],
+            markets=[], opportunities=[], crypto_snaps={}, regime="DEPLOY", window_fills=20,
+            state=st, now_ts=self.now_ts + 60.0, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
+        )
+        self.assertTrue(any(a.kind == "SELL_MARKET" and "close_only_emergency_stop" in a.reason for a in a2))
+
+        # 2. Desk E (mm_budget_frac=0) 撤销在途 MM 买单，并将 Fed 0.900001 的 0.91 卖单精准下调至 0.90 保本离场
+        m_fed = make_market(
+            "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506",
+            "Fed +25 bps?", 0.86, 0.87, 0.13, 0.14, end_iso="2027-01-28T04:59:00Z", tick="0.01", vol_24h=300_000.0,
+        )
+        pos_fed = Position(m_fed.yes.symbol, 8000.0, "8000", 0.900001, 7200.01, 0.86, 6880.0, -320.0)
+        acts_mm = enforce_risk_caps_and_plan(
+            equity=99_000.0, cash=50_000.0, positions={pos_fed.symbol: pos_fed},
+            open_orders=[
+                {"id": "mm_buy_1", "symbol": m_fed.yes.symbol, "side": "buy", "qty": "1000", "filled_qty": "0", "limit_price": "0.86"},
+                {"id": "mm_sell_1", "symbol": m_fed.yes.symbol, "side": "sell", "qty": "8000", "filled_qty": "0", "limit_price": "0.91"},
+            ],
+            markets=[m_fed], opportunities=[], crypto_snaps={}, regime="DEPLOY", window_fills=20,
+            state={}, now_ts=self.now_ts, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "mm_buy_1" and a.reason == "mm_disabled" for a in acts_mm))
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_fed.yes.symbol and a.limit_price == "0.9" for a in acts_mm))
+
+        # 3. 轨道 G (alpha_convex_barbell) 正确生成非对称凸性买单且低价期权不触发 12% 误止损，大赚 +$35k 切入 DEFEND_LEAD
+        m_btc52 = make_market(
+            "will-bitcoin-reach-52pt5k-in-december-2026", "Will Bitcoin reach $52,500 in December?",
+            0.17, 0.18, 0.82, 0.83, tick="0.01", vol_24h=75_000.0, desc="Binance 1 minute candle High",
+            yes_bids=((0.17, 500.0),),
+        )
+        m_h200 = make_market(
+            "h200-average-rental-price-in-december-2026-above-5pt50",
+            "Will the average Ornn H200 rental price in December 2026 be above $5.50?",
+            0.023, 0.024, 0.976, 0.977, tick="0.001", vol_24h=70_000.0,
+            yes_bids=((0.023, 70.0),),
+        )
+        opps_g = evaluate_opportunities([m_btc52, m_h200], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_CONVEX_BARBELL)
+        self.assertEqual(len(opps_g), 2)
+        self.assertTrue(all(o.risk_tier == "convex" and o.side == "YES" for o in opps_g))
+        pos_cvx = Position(m_btc52.yes.symbol, 50000.0, "50000", 0.20, 10000.0, 0.17, 8500.0, -1500.0)
+        acts_g = enforce_risk_caps_and_plan(
+            equity=98_500.0, cash=88_500.0, positions={pos_cvx.symbol: pos_cvx}, open_orders=[],
+            markets=[m_btc52, m_h200], opportunities=opps_g, crypto_snaps={}, regime="DEPLOY", window_fills=20,
+            state={}, now_ts=self.now_ts, profile=PROFILE_ALPHA_CONVEX_BARBELL,
+        )
+        self.assertFalse(any(a.kind == "SELL_MARKET" for a in acts_g))
+        self.assertEqual(determine_regime(self.now_ts, 136_000.0, 100_000.0, {}), "DEFEND_LEAD")
+
+        # 4. 轨道 F (alpha_clean_sprint) 启用新 Dec 31 深盘锚点（含 xAI NO）且 0% MM
+        m_xai = make_market(
+            "will-xai-have-the-best-ai-model-at-the-end-of-december-2026",
+            "Will xAI have the best AI model at the end of December 2026?",
+            0.011, 0.013, 0.987, 0.989, tick="0.001", vol_24h=115_000.0,
+            no_bids=((0.987, 25000.0),),
+        )
+        opps_f = evaluate_opportunities([m_xai], {}, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_SPRINT)
+        self.assertEqual(len(opps_f), 1)
+        self.assertEqual(opps_f[0].side, "NO")
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
