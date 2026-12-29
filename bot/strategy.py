@@ -483,6 +483,8 @@ def enforce_risk_caps_and_plan(
     opp_by_sym = {o.symbol: o for o in opportunities}
     mm_symbols: dict[str, tuple[BinaryMarket, SideBook]] = {}
     for slug, mm_side in MM_WHITELIST.items():
+        if slug in profile.anchors:
+            continue
         m_obj = market_by_slug.get(slug)
         if not m_obj:
             continue
@@ -496,7 +498,14 @@ def enforce_risk_caps_and_plan(
     open_sell_orders_by_sym: dict[str, list[dict[str, Any]]] = {}
     for o in open_orders:
         if o.get("side") == "sell":
-            open_sell_orders_by_sym.setdefault(str(o.get("symbol") or ""), []).append(o)
+            sym_s = str(o.get("symbol") or "")
+            pos_s = positions.get(sym_s)
+            if pos_s is None or pos_s.qty <= 0.0:
+                oid_s = str(o.get("id") or "")
+                if oid_s:
+                    actions.append(PlannedAction(kind="CANCEL", symbol=sym_s, reason="orphan_sell_no_position", order_id=oid_s))
+                continue
+            open_sell_orders_by_sym.setdefault(sym_s, []).append(o)
 
     stop_strikes: dict[str, int] = state.setdefault("stop_strikes", {})
     stopped_until: dict[str, float] = state.setdefault("stopped_until", {})
