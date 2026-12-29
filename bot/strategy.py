@@ -698,9 +698,9 @@ def enforce_risk_caps_and_plan(
                         )
             continue
 
-        # 2c-bis. Ornn 官方算力指数实时量化止损（若新公布日结算价跳涨导致理论胜率跌破市价）
+        # 2c-bis. Ornn 官方算力指数实时量化止损（仅保护高胜率主仓 avg>=0.45；低价凸性期权持有博弈赔率不提前割肉）
         ospec = parse_ornn_avg_contract(m.question)
-        if ospec is not None and ornn_histories and ospec.gpu in ornn_histories:
+        if pos.avg_cost >= 0.45 and ospec is not None and ornn_histories and ospec.gpu in ornn_histories:
             ym_prefix = f"{ospec.year:04d}-{ospec.month:02d}-"
             mvals = [v for d, v in ornn_histories[ospec.gpu] if d.startswith(ym_prefix)]
             p_yes_o = fair_yes_prob_ornn_monthly_avg(ospec, mvals)
@@ -719,9 +719,9 @@ def enforce_risk_caps_and_plan(
                     )
                     continue
 
-        # 2c. 加密货币实时障碍逼近预警止损（严格使用双边保守概率，并设置 6 小时止损冷却防反复拉锯）
+        # 2c. 加密货币实时障碍逼近预警止损（仅保护高胜率主仓 avg>=0.45；低价凸性期权 avg<0.45 持有博弈赔率不按保守 IV 误止损）
         cspec = parse_crypto_contract(m.question, m.description)
-        if cspec is not None and cspec.asset in crypto_snaps:
+        if pos.avg_cost >= 0.45 and cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
             days_left = max(0.05, (m.end_ts - now_ts) / 86400.0)
             fair_side = fair_side_prob_crypto(cspec, side_name, snap.spot, days_left / 365.0, snap.realized_vol_30d, snap.implied_vol_atm)
