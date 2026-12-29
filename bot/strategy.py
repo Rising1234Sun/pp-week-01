@@ -973,9 +973,13 @@ def enforce_risk_caps_and_plan(
         avail_cash = max(0.0, avail_cash - spent)
         kept_open_count += 2
 
-    # 5. 核心高 EV 仓位部署（严格遵守轨道单事件/集群上限与单笔 <=18% size_cap）
+    # 5. 核心高 EV 仓位部署（优先覆盖尚无在途买单的合约，严防已挂单合约拆单/volume_cap 抢占共享 IP 限频配额）
     need_fast_compliance_fills = window_fills < MIN_FILLS_TARGET
-    for opp in opportunities:
+    ordered_opps = sorted(
+        opportunities,
+        key=lambda x: (1 if open_buy_orders_by_sym.get(x.symbol) else 0),
+    )
+    for opp in ordered_opps:
         if kept_open_count >= MAX_OPEN_ORDERS:
             break
         if now_ts < float(stopped_until.get(opp.symbol, 0.0)):
@@ -1053,8 +1057,9 @@ def enforce_risk_caps_and_plan(
                     reprice_ts_map[opp.symbol] = now_ts
                 continue
 
-            # 若尚有充足补仓空间（如深度扩宽或拆单补满），保留原队首优先权并允许最多 3 笔被动单
-            if len(existing_open) >= 3 or topup_usd < max(1000.0, equity * 0.02):
+            # 凸性单受 volume_cap 限制时仅维持 1 笔队首单，避免重复刷单；其余主线允许最多 2 笔拆单补满
+            max_parallel = 1 if opp.risk_tier == "convex" else 2
+            if len(existing_open) >= max_parallel or topup_usd < max(1000.0, equity * 0.02):
                 continue
 
         if avail_cash < MIN_ORDER_NOTIONAL_USD or total_deployed >= max_deploy_usd - MIN_ORDER_NOTIONAL_USD:

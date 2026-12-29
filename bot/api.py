@@ -57,14 +57,30 @@ def http_json(
                 return json.loads(raw.decode("utf-8")) if raw else {}
         except HTTPError as exc:
             body_text = exc.read().decode("utf-8", errors="replace")
-            if exc.code in (429, 502, 503, 504) and attempt < retries:
-                time.sleep(1.5 * (attempt + 1))
-                last_err = exc
-                continue
             try:
                 parsed = json.loads(body_text)
             except Exception:
                 parsed = {}
+            if exc.code in (429, 502, 503, 504) and attempt < retries:
+                sleep_s = 1.5 * (attempt + 1)
+                if exc.code == 429:
+                    ra = None
+                    if isinstance(parsed, dict):
+                        det = parsed.get("details")
+                        if isinstance(det, dict) and det.get("retry_after_seconds") is not None:
+                            try:
+                                ra = float(det["retry_after_seconds"])
+                            except (TypeError, ValueError):
+                                ra = None
+                    if ra is None:
+                        m_ra = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*second", body_text, re.IGNORECASE)
+                        if m_ra:
+                            ra = float(m_ra.group(1))
+                    if ra is not None:
+                        sleep_s = min(max(1.0, ra + 0.6), 11.5)
+                time.sleep(sleep_s)
+                last_err = exc
+                continue
             if isinstance(parsed, dict) and parsed.get("code"):
                 raise VenueOrderError(
                     exc.code,
