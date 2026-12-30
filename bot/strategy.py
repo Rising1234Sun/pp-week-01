@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import math
 from typing import Any
 
 from .api import BinaryMarket, CryptoVolSnapshot, Position, SideBook, max_safe_usd_for_vwap_slip
@@ -231,13 +232,23 @@ def evaluate_opportunities(
                 continue
 
         # 1. 策略 A1：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价（双边保守波动率下界，杜绝高 RV 虚增 YES 伪优势）
-        # 高 edge 中期错价走高优 quant_crypto；极高确定性深盘口障碍（fair>=0.995 如 BTC $35k NO）走低优安全债填仓
+        # 硬隔离近障碍高 Gamma 噪声（距障碍 <4.5% 且 fair<0.96 严禁入场，杜绝 $170 波动洗盘）；深虚值安全边际（>=7% 缓冲且 fair>=0.985）纳入稳健 carry
         cspec = parse_crypto_contract(m.question, m.description)
         if cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
+            barrier_dist = abs(math.log(cspec.strike / max(snap.spot, 1e-9))) if cspec.payoff_type == "barrier" else 1.0
             for side, sb in (("YES", m.yes), ("NO", m.no)):
                 fair_p = fair_side_prob_crypto(cspec, side, snap.spot, t_years, snap.realized_vol_30d, snap.implied_vol_atm)
+                if cspec.payoff_type == "barrier" and fair_p < 0.96 and barrier_dist < 0.045:
+                    continue
                 is_ultra_safe = fair_p >= 0.995 and profile.allow_crypto_bond_filler
+                is_deep_otm_carry = (not is_ultra_safe) and fair_p >= 0.985 and barrier_dist >= 0.07
+                if is_ultra_safe:
+                    c_cap, c_prio, c_tier, c_edge, c_ann = 0.18, 9, "bond", 0.003, 0.35
+                elif is_deep_otm_carry:
+                    c_cap, c_prio, c_tier, c_edge, c_ann = 0.14, 3, "alpha", 0.006, 0.80
+                else:
+                    c_cap, c_prio, c_tier, c_edge, c_ann = 0.20, (2 if fair_p >= 0.94 else 6), "quant_crypto", 0.015, 1.20
                 opp = _build_opp_from_side(
                     m=m,
                     theme=theme,
@@ -245,13 +256,13 @@ def evaluate_opportunities(
                     sb=sb,
                     fair_prob=fair_p,
                     days_left=days_left,
-                    base_cap=min(0.18 if is_ultra_safe else 0.20, profile.max_single_event_frac),
+                    base_cap=min(c_cap, profile.max_single_event_frac),
                     max_event_cap=profile.max_single_event_frac,
-                    priority=9 if is_ultra_safe else (2 if fair_p >= 0.94 else 6),
-                    risk_tier="bond" if is_ultra_safe else "quant_crypto",
+                    priority=c_prio,
+                    risk_tier=c_tier,
                     source=f"bs_{cspec.payoff_type}_{cspec.asset}_S{snap.spot:.0f}_K{cspec.strike:.0f}",
-                    min_edge=0.003 if is_ultra_safe else 0.015,
-                    min_ann_yield=0.35 if is_ultra_safe else 1.20,
+                    min_edge=c_edge,
+                    min_ann_yield=c_ann,
                 )
                 if opp is not None:
                     opps.append(opp)
@@ -708,7 +719,7 @@ def enforce_risk_caps_and_plan(
                         )
             continue
 
-        # 2c-bis. Ornn 官方算力指数实时量化止损（仅保护高胜率主仓 avg>=0.45；低价凸性期权持有博弈赔率不提前割肉）
+        # 2c-bis. Ornn 官方算力指数实时量化止损（仅保护高胜率主仓 avg>=0.45；防单周期噪声，需 >=5¢ 负偏且双确认，>=25¢ 崩盘立即止损）
         ospec = parse_ornn_avg_contract(m.question)
         if pos.avg_cost >= 0.45 and ospec is not None and ornn_histories and ospec.gpu in ornn_histories:
             ym_prefix = f"{ospec.year:04d}-{ospec.month:02d}-"
@@ -716,38 +727,53 @@ def enforce_risk_caps_and_plan(
             p_yes_o = fair_yes_prob_ornn_monthly_avg(ospec, mvals)
             if p_yes_o is not None:
                 fair_side_o = p_yes_o if side_name == "YES" else (1.0 - p_yes_o)
-                if fair_side_o < sb.best_bid - 0.020:
+                ornn_gap = sb.best_bid - fair_side_o
+                if ornn_gap >= 0.050:
+                    okey = f"{sym}:ornn"
+                    stop_strikes[okey] = int(stop_strikes.get(okey, 0)) + 1
+                    if ornn_gap >= 0.250 or stop_strikes[okey] >= STOP_LOSS_CONFIRM_TICKS:
+                        stop_strikes[okey] = 0
+                        stopped_until[sym] = now_ts + 6 * 3600.0
+                        actions.append(
+                            PlannedAction(
+                                kind="SELL_MARKET",
+                                symbol=sym,
+                                reason=f"ornn_quant_stop_fair_{fair_side_o:.3f}_bid_{sb.best_bid:.3f}",
+                                qty=pos.qty,
+                                est_price=sb.best_bid,
+                                exact_qty_text=pos.qty_text,
+                            )
+                        )
+                        continue
+                else:
+                    stop_strikes[f"{sym}:ornn"] = 0
+
+        # 2c. 加密货币实时障碍逼近预警止损（仅保护高胜率主仓 avg>=0.45；防微小波动市价洗盘，需 >=6¢ 负偏且双确认，>=25¢ 暴跌立即止损）
+        cspec = parse_crypto_contract(m.question, m.description)
+        if pos.avg_cost >= 0.45 and cspec is not None and cspec.asset in crypto_snaps:
+            snap = crypto_snaps[cspec.asset]
+            days_left = max(0.05, (m.end_ts - now_ts) / 86400.0)
+            fair_side = fair_side_prob_crypto(cspec, side_name, snap.spot, days_left / 365.0, snap.realized_vol_30d, snap.implied_vol_atm)
+            crypto_gap = sb.best_bid - fair_side
+            if crypto_gap >= 0.060:
+                ckey = f"{sym}:crypto"
+                stop_strikes[ckey] = int(stop_strikes.get(ckey, 0)) + 1
+                if crypto_gap >= 0.250 or stop_strikes[ckey] >= STOP_LOSS_CONFIRM_TICKS:
+                    stop_strikes[ckey] = 0
+                    stopped_until[sym] = now_ts + 6 * 3600.0
                     actions.append(
                         PlannedAction(
                             kind="SELL_MARKET",
                             symbol=sym,
-                            reason=f"ornn_quant_stop_fair_{fair_side_o:.3f}_bid_{sb.best_bid:.3f}",
+                            reason=f"crypto_quant_stop_fair_{fair_side:.3f}_bid_{sb.best_bid:.3f}",
                             qty=pos.qty,
                             est_price=sb.best_bid,
                             exact_qty_text=pos.qty_text,
                         )
                     )
                     continue
-
-        # 2c. 加密货币实时障碍逼近预警止损（仅保护高胜率主仓 avg>=0.45；低价凸性期权 avg<0.45 持有博弈赔率不按保守 IV 误止损）
-        cspec = parse_crypto_contract(m.question, m.description)
-        if pos.avg_cost >= 0.45 and cspec is not None and cspec.asset in crypto_snaps:
-            snap = crypto_snaps[cspec.asset]
-            days_left = max(0.05, (m.end_ts - now_ts) / 86400.0)
-            fair_side = fair_side_prob_crypto(cspec, side_name, snap.spot, days_left / 365.0, snap.realized_vol_30d, snap.implied_vol_atm)
-            if fair_side < sb.best_bid - 0.015:
-                stopped_until[sym] = now_ts + 6 * 3600.0
-                actions.append(
-                    PlannedAction(
-                        kind="SELL_MARKET",
-                        symbol=sym,
-                        reason=f"crypto_quant_stop_fair_{fair_side:.3f}_bid_{sb.best_bid:.3f}",
-                        qty=pos.qty,
-                        est_price=sb.best_bid,
-                        exact_qty_text=pos.qty_text,
-                    )
-                )
-                continue
+            else:
+                stop_strikes[f"{sym}:crypto"] = 0
 
         # 2d. 突发基本面恶化双确认止损（低价凸性期权 avg<0.45 持有博弈赔率不按 12% 噪点误止损；核心高胜率仓位跌超 12% 双确认止损并 6h 冷却）
         if pos.avg_cost >= 0.45 and mid_px <= pos.avg_cost * (1.0 - STOP_LOSS_DROP_FRAC):

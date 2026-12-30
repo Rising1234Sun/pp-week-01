@@ -608,6 +608,52 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertEqual(len(opps_f), 1)
         self.assertEqual(opps_f[0].side, "NO")
 
+        # 5. 近障碍高 Gamma 过滤 & 深虚值安全 carry & 量化止损防单跳洗盘
+        m_btc50 = make_market(
+            "will-bitcoin-reach-50k-in-december-2026",
+            "Will Bitcoin reach $50,000 in December?",
+            0.83, 0.85, 0.15, 0.17, tick="0.01", vol_24h=200_000.0,
+            yes_bids=((0.83, 20000.0),),
+            end_iso="2026-12-28T15:00:00Z",
+        )
+        m_btc45 = make_market(
+            "will-bitcoin-dip-to-45k-in-december-2026",
+            "Will Bitcoin dip to $45,000 in December?",
+            0.023, 0.026, 0.974, 0.977, tick="0.001", vol_24h=200_000.0,
+            no_bids=((0.974, 20000.0),),
+            end_iso="2026-12-28T15:00:00Z",
+        )
+        snaps_near = {"BTC": CryptoVolSnapshot(spot=49769.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
+        opps_near = evaluate_opportunities([m_btc50, m_btc45], snaps_near, self.now_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_SPRINT)
+        self.assertEqual([o.slug for o in opps_near], ["will-bitcoin-dip-to-45k-in-december-2026"])
+        self.assertEqual(opps_near[0].side, "NO")
+
+        # BTC 小幅回撤导致 fair=0.79 vs bid=0.83 (gap=0.04 < 0.06) 不得触发市价洗盘止损
+        pos_50 = {m_btc50.yes.symbol: Position(m_btc50.yes.symbol, 5000.0, "5000", 0.86, 4300.0, 0.83, 4150.0, -150.0)}
+        snaps_tick = {"BTC": CryptoVolSnapshot(spot=49580.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
+        st_tick: dict = {}
+        acts_no_whipsaw = enforce_risk_caps_and_plan(
+            equity=99_000.0, cash=94_000.0, positions=pos_50, open_orders=[],
+            markets=[m_btc50], opportunities=[], crypto_snaps=snaps_tick, regime="DEPLOY", window_fills=20,
+            state=st_tick, now_ts=self.now_ts, profile=PROFILE_ALPHA_CLEAN_SPRINT,
+        )
+        self.assertFalse(any(a.kind == "SELL_MARKET" for a in acts_no_whipsaw))
+
+        # 真正跌破 6¢+ 负偏（gap 约 0.11 < 0.25）需双周期确认才止损
+        snaps_drop = {"BTC": CryptoVolSnapshot(spot=49400.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
+        acts_drop1 = enforce_risk_caps_and_plan(
+            equity=99_000.0, cash=94_000.0, positions=pos_50, open_orders=[],
+            markets=[m_btc50], opportunities=[], crypto_snaps=snaps_drop, regime="DEPLOY", window_fills=20,
+            state=st_tick, now_ts=self.now_ts + 60, profile=PROFILE_ALPHA_CLEAN_SPRINT,
+        )
+        self.assertFalse(any(a.kind == "SELL_MARKET" for a in acts_drop1))
+        acts_drop2 = enforce_risk_caps_and_plan(
+            equity=99_000.0, cash=94_000.0, positions=pos_50, open_orders=[],
+            markets=[m_btc50], opportunities=[], crypto_snaps=snaps_drop, regime="DEPLOY", window_fills=20,
+            state=st_tick, now_ts=self.now_ts + 120, profile=PROFILE_ALPHA_CLEAN_SPRINT,
+        )
+        self.assertTrue(any(a.kind == "SELL_MARKET" and a.symbol == m_btc50.yes.symbol for a in acts_drop2))
+
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
         orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
