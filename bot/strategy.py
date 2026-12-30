@@ -240,9 +240,9 @@ def evaluate_opportunities(
                 continue
 
         # 1. 策略 A1：加密货币价格门槛合约实时 Black-Scholes / 障碍期权定量定价（双边保守波动率下界，杜绝高 RV 虚增 YES 伪优势）
-        # 硬隔离近障碍高 Gamma 噪声（距障碍 <4.5% 且 fair<0.96 严禁入场，杜绝 $170 波动洗盘）；深虚值安全边际（>=7% 缓冲且 fair>=0.985）纳入稳健 carry
+        # 硬隔离近障碍高 Gamma 噪声（距障碍 <4.5% 且 fair<0.96 严禁入场，杜绝 $170 波动洗盘）；若已在 profile.anchors 显式配置则交由第 2 节处理
         cspec = parse_crypto_contract(m.question, m.description)
-        if cspec is not None and cspec.asset in crypto_snaps:
+        if cspec is not None and m.slug not in profile.anchors and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
             barrier_dist = abs(math.log(cspec.strike / max(snap.spot, 1e-9))) if cspec.payoff_type == "barrier" else 1.0
             for side, sb in (("YES", m.yes), ("NO", m.no)):
@@ -314,7 +314,7 @@ def evaluate_opportunities(
                     continue
                 mid = 0.5 * (sb.best_bid + sb.best_ask)
                 spread = sb.best_ask - sb.best_bid
-                if 0.86 <= mid <= 0.992 and spread <= 0.025:
+                if max(0.86, profile.wave2_min_mid) <= mid <= 0.992 and spread <= 0.025:
                     if regime in ("DEFEND_LEAD", "DD_FREEZE") and mid < 0.985:
                         continue
                     fair_p = 1.0 - (1.0 - mid) * 0.65

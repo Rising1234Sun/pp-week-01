@@ -12,6 +12,7 @@ import unittest
 from bot.api import BinaryMarket, CryptoVolSnapshot, Position, PredictedClient, SideBook, max_safe_usd_for_vwap_slip
 from bot.config import (
     MAX_SINGLE_ORDER_FRAC,
+    PROFILE_ALPHA_CLEAN_FORTRESS,
     PROFILE_ALPHA_CLEAN_SPRINT,
     PROFILE_ALPHA_CONVEX_BARBELL,
     PROFILE_ALPHA_NO_CUBA,
@@ -717,6 +718,31 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             state={}, now_ts=post_midnight_ts, profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
         )
         self.assertFalse(any(a.kind == "SELL_MARKET" for a in acts_hold))
+
+        # 4. 堡垒轨道 J (alpha_clean_fortress)：午夜前空仓、拦截 0.88 Wave-2 赌单、放行 0.975 安全债与深买盘 BTC $42.5k NO
+        post_j_ts = datetime(2026, 12, 31, 0, 7, 0, tzinfo=timezone.utc).timestamp()
+        m_w2_risky = make_market(
+            "wave2-risky-88", "Some risky Jan 2 event?",
+            0.875, 0.885, 0.115, 0.125, tick="0.001", vol_24h=80_000.0,
+            yes_bids=((0.875, 10000.0),), end_iso="2027-01-02T12:00:00Z",
+        )
+        m_w2_safe = make_market(
+            "wave2-safe-975", "Some ultra safe Jan 2 event?",
+            0.973, 0.977, 0.023, 0.027, tick="0.001", vol_24h=80_000.0,
+            yes_bids=((0.973, 10000.0),), end_iso="2027-01-02T12:00:00Z",
+        )
+        m_btc425 = make_market(
+            "will-bitcoin-dip-to-42pt5k-in-december-2026-from-december-5",
+            "Will Bitcoin dip to $42,500 in December?",
+            0.010, 0.012, 0.988, 0.990, tick="0.001", vol_24h=62_000.0,
+            no_bids=((0.988, 25000.0),), end_iso="2027-01-01T05:00:00Z",
+        )
+        self.assertEqual(evaluate_opportunities([m_w2_risky, m_w2_safe, m_btc425], snaps, pre_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS), [])
+        opps_j = evaluate_opportunities([m_w2_risky, m_w2_safe, m_btc425], snaps, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS)
+        slugs_j = {o.slug: o.side for o in opps_j}
+        self.assertNotIn("wave2-risky-88", slugs_j)
+        self.assertEqual(slugs_j.get("wave2-safe-975"), "YES")
+        self.assertEqual(slugs_j.get(m_btc425.slug), "NO")
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""

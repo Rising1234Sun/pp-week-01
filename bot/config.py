@@ -112,6 +112,7 @@ class StrategyProfile:
     allow_post_window_catalysts: bool = False
     max_entry_spread: float = MAX_ENTRY_SPREAD
     disable_quant_stop_on_anchors: bool = False
+    wave2_min_mid: float = 0.86
 
 
 # 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI/伊朗主线 + 22% 零费做市激活闲置现金 + Wave-2
@@ -252,14 +253,18 @@ PROFILE_ALPHA_CLEAN_SPRINT = StrategyProfile(
     max_vwap_slip_alpha=0.008,
     max_vwap_slip_bond=0.004,
     allow_crypto_bond_filler=False,
+    wave2_min_mid=0.965,
     anchors={
         "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.988, 0.20, 2, "alpha"),
         "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.982, 0.14, 3, "alpha"),
         "cuban-regime-falls-in-2026": AnchorSpec("NO", 0.993, 0.12, 4, "alpha"),
         "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.978, 0.08, 4, "alpha"),
+        "will-bitcoin-dip-to-42pt5k-in-december-2026-from-december-5": AnchorSpec("NO", 0.998, 0.16, 4, "alpha"),
         "will-xai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.996, 0.15, 5, "alpha"),
         "will-anthropic-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.9975, 0.10, 6, "alpha"),
         "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.935, 0.05, 7, "alpha"),
+        "us-announces-end-of-iranian-blockade-by-december-31-2026-20260727171803489-375-949-645-919-269-157-255-857": AnchorSpec("NO", 0.9985, 0.12, 8, "bond"),
+        "strait-of-hormuz-traffic-returns-to-normal-by-december-31": AnchorSpec("NO", 0.9992, 0.10, 9, "bond"),
         "russia-x-ukraine-ceasefire-by-december-31-2026": AnchorSpec("NO", 0.9985, 0.10, 10, "bond"),
         "bab-el-mandeb-strait-effectively-closed-by-december-31-983-117-222-252": AnchorSpec("NO", 0.9988, 0.08, 11, "bond"),
     },
@@ -357,6 +362,41 @@ PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
     },
 )
 
+# 轨道 J（V10.1 午夜后零回撤深盘堡垒号 willowline-core）：
+# 严格 2026-12-31 00:06Z 后开仓（前 5 段 0% 回撤），0% 彩票/0% 争议合约，100% 深买盘 12/31 确定性收敛 + >=0.965 Wave-2 守榜前 10–15
+PROFILE_ALPHA_CLEAN_FORTRESS = StrategyProfile(
+    name="alpha_clean_fortress",
+    max_single_event_frac=0.18,
+    max_cluster_frac=0.36,
+    max_total_deploy_frac=0.95,
+    excluded_themes=frozenset(),
+    mm_budget_frac=0.0,
+    recycle_legacy=False,
+    passive_only=False,
+    mm_per_symbol_frac=0.0,
+    mm_cluster_cap_frac=0.0,
+    max_vwap_slip_alpha=0.006,
+    max_vwap_slip_bond=0.003,
+    allow_crypto_bond_filler=False,
+    start_after_ts=datetime(2026, 12, 31, 0, 6, 0, tzinfo=timezone.utc).timestamp(),
+    allow_post_window_catalysts=False,
+    max_entry_spread=0.025,
+    disable_quant_stop_on_anchors=False,
+    wave2_min_mid=0.965,
+    anchors={
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.978, 0.10, 1, "alpha"),
+        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.965, 0.08, 2, "alpha"),
+        "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.993, 0.14, 2, "alpha"),
+        "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.995, 0.10, 3, "alpha"),
+        "will-bitcoin-reach-55000-by-december-31-2026-from-december-9": AnchorSpec("NO", 0.994, 0.12, 3, "alpha"),
+        "will-bitcoin-dip-to-42pt5k-in-december-2026-from-december-5": AnchorSpec("NO", 0.998, 0.18, 4, "alpha"),
+        "us-announces-end-of-iranian-blockade-by-december-31-2026-20260727171803489-375-949-645-919-269-157-255-857": AnchorSpec("NO", 0.9985, 0.12, 6, "bond"),
+        "cuban-regime-falls-in-2026": AnchorSpec("NO", 0.9988, 0.12, 7, "bond"),
+        "strait-of-hormuz-traffic-returns-to-normal-by-december-31": AnchorSpec("NO", 0.9992, 0.10, 8, "bond"),
+        "elon-musk-of-tweets-december-25-january-1-2027-200-219": AnchorSpec("NO", 0.9995, 0.06, 9, "bond"),
+    },
+)
+
 PROFILES: dict[str, StrategyProfile] = {
     "alpha_no_cuba": PROFILE_ALPHA_NO_CUBA,
     "alpha_tri_core": PROFILE_ALPHA_TRI_CORE,
@@ -367,6 +407,7 @@ PROFILES: dict[str, StrategyProfile] = {
     "alpha_convex_barbell": PROFILE_ALPHA_CONVEX_BARBELL,
     "alpha_striker_breakout": PROFILE_ALPHA_STRIKER_BREAKOUT,
     "alpha_striker_corridor": PROFILE_ALPHA_STRIKER_CORRIDOR,
+    "alpha_clean_fortress": PROFILE_ALPHA_CLEAN_FORTRESS,
 }
 
 # 向后兼容默认锚点引用
