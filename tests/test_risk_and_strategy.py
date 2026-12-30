@@ -676,15 +676,22 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             yes_bids=((0.79, 12000.0),),
             end_iso="2027-01-06T04:59:00Z",
         )
-        m_btc50 = make_market(
-            "will-bitcoin-reach-50k-in-december-2026-from-december-28",
-            "Will Bitcoin reach $50,000 in December?",
-            0.90, 0.92, 0.08, 0.10, tick="0.01", vol_24h=140_000.0,
-            yes_bids=((0.90, 15000.0),), no_bids=((0.08, 5000.0),),
+        m_btc475 = make_market(
+            "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24",
+            "Will Bitcoin dip to $47,500 in December?",
+            0.14, 0.16, 0.84, 0.86, tick="0.01", vol_24h=130_000.0,
+            yes_bids=((0.14, 5000.0),), no_bids=((0.84, 15000.0),),
             end_iso="2027-01-01T05:00:00Z",
         )
-        snaps = {"BTC": CryptoVolSnapshot(spot=49700.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
-        mkts = [m_eu, m_cuba_jan5, m_btc50]
+        m_dead_50 = make_market(
+            "will-bitcoin-reach-50k-in-december-2026-from-december-28",
+            "Will Bitcoin reach $50,000 in December?",
+            0.998, 0.999, 0.001, 0.002, tick="0.001", vol_24h=140_000.0,
+            yes_bids=((0.998, 15000.0),), no_bids=((0.001, 5000.0),),
+            end_iso="2027-01-01T05:00:00Z",
+        )
+        snaps = {"BTC": CryptoVolSnapshot(spot=50010.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
+        mkts = [m_eu, m_cuba_jan5, m_btc475, m_dead_50]
 
         # 1. 午夜门禁前（23:45Z）严格返回空机会与空动作
         for prof in (PROFILE_ALPHA_STRIKER_BREAKOUT, PROFILE_ALPHA_STRIKER_CORRIDOR):
@@ -696,25 +703,36 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             )
             self.assertEqual(acts_pre, [])
 
-        # 2. 午夜门禁后（00:05Z）：Breakout 买 EU NO + Cuba Jan5 YES + BTC 50k YES；Corridor 买 EU YES + Cuba Jan5 YES + BTC 50k NO
+        # 2. 午夜门禁后（00:05Z）：Breakout 买 EU NO + Cuba Jan5 YES + BTC dip 47.5k NO；Corridor 买 EU YES + Cuba Jan5 YES + BTC dip 47.5k YES；已敲出死合约严禁买入
         opps_h = evaluate_opportunities(mkts, snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT)
         by_slug_h = {o.slug: o for o in opps_h}
         self.assertEqual(by_slug_h[m_eu.slug].side, "NO")
         self.assertEqual(by_slug_h[m_cuba_jan5.slug].side, "YES")
-        self.assertEqual(by_slug_h[m_btc50.slug].side, "YES")
+        self.assertEqual(by_slug_h[m_btc475.slug].side, "NO")
+        self.assertNotIn(m_dead_50.slug, by_slug_h)
 
         opps_i = evaluate_opportunities(mkts, snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
         by_slug_i = {o.slug: o for o in opps_i}
         self.assertEqual(by_slug_i[m_eu.slug].side, "YES")
         self.assertEqual(by_slug_i[m_cuba_jan5.slug].side, "YES")
-        self.assertEqual(by_slug_i[m_btc50.slug].side, "NO")
+        self.assertEqual(by_slug_i[m_btc475.slug].side, "YES")
+        self.assertNotIn(m_dead_50.slug, by_slug_i)
 
-        # 3. 锋线轨道显式锚点禁用 2c 加密量化洗盘止损（BTC 回撤 $600 不触发 SELL_MARKET）
-        pos_50 = {m_btc50.yes.symbol: Position(m_btc50.yes.symbol, 5000.0, "5000", 0.91, 4550.0, 0.90, 4500.0, -50.0)}
-        snaps_dip = {"BTC": CryptoVolSnapshot(spot=49100.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
+        # 凸性档死合约硬拦截（0.001/0.002 已敲出期权绝不误买）
+        m_dead_cvx = make_market(
+            "will-bitcoin-reach-52pt5k-in-december-2026",
+            "Will Bitcoin reach $52,500 in December?",
+            0.001, 0.002, 0.998, 0.999, tick="0.001", vol_24h=120_000.0,
+            yes_bids=((0.001, 500.0),), end_iso="2027-01-01T05:00:00Z",
+        )
+        self.assertEqual(evaluate_opportunities([m_dead_cvx], snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT), [])
+
+        # 3. 锋线轨道显式锚点禁用 2c 加密量化洗盘止损（BTC 回撤不触发 SELL_MARKET）
+        pos_475 = {m_btc475.no.symbol: Position(m_btc475.no.symbol, 5000.0, "5000", 0.85, 4250.0, 0.84, 4200.0, -50.0)}
+        snaps_dip = {"BTC": CryptoVolSnapshot(spot=48900.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
         acts_hold = enforce_risk_caps_and_plan(
-            equity=100_000.0, cash=95_000.0, positions=pos_50, open_orders=[],
-            markets=[m_btc50], opportunities=[], crypto_snaps=snaps_dip, regime="DEPLOY", window_fills=20,
+            equity=100_000.0, cash=95_000.0, positions=pos_475, open_orders=[],
+            markets=[m_btc475], opportunities=[], crypto_snaps=snaps_dip, regime="DEPLOY", window_fills=20,
             state={}, now_ts=post_midnight_ts, profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
         )
         self.assertFalse(any(a.kind == "SELL_MARKET" for a in acts_hold))

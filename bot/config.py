@@ -320,8 +320,8 @@ PROFILE_ALPHA_STRIKER_BREAKOUT = StrategyProfile(
     disable_quant_stop_on_anchors=True,
     anchors={
         "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.84, 0.16, 1, "catalyst"),
-        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.28, 0.07, 1, "convex"),
-        "will-bitcoin-reach-50k-in-december-2026-from-december-28": AnchorSpec("YES", 0.955, 0.18, 2, "catalyst"),
+        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.32, 0.08, 1, "convex"),
+        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("NO", 0.945, 0.18, 2, "catalyst"),
         "us-x-cuba-effective-ceasefire-continues-through-january-5-2027": AnchorSpec("YES", 0.91, 0.18, 2, "catalyst"),
         "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.975, 0.16, 3, "catalyst"),
         "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.965, 0.14, 4, "catalyst"),
@@ -352,12 +352,12 @@ PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
     disable_quant_stop_on_anchors=True,
     anchors={
         "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("YES", 0.54, 0.14, 1, "catalyst"),
-        "will-bitcoin-reach-50k-in-december-2026-from-december-28": AnchorSpec("NO", 0.22, 0.06, 1, "convex"),
-        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("YES", 0.26, 0.06, 1, "convex"),
+        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("YES", 0.28, 0.08, 1, "convex"),
         "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("NO", 0.935, 0.18, 2, "catalyst"),
         "us-x-cuba-effective-ceasefire-continues-through-january-5-2027": AnchorSpec("YES", 0.91, 0.16, 2, "catalyst"),
         "miguel-diaz-canel-out-as-leader-of-cuba-by-january-31-2027": AnchorSpec("NO", 0.93, 0.14, 3, "catalyst"),
         "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.975, 0.16, 3, "catalyst"),
+        "will-bitcoin-dip-to-45k-in-december-2026-from-december-23": AnchorSpec("NO", 0.992, 0.06, 4, "alpha"),
         "elon-musk-of-tweets-december-25-january-1-2027-200-219": AnchorSpec("NO", 0.9995, 0.05, 8, "bond"),
     },
 )

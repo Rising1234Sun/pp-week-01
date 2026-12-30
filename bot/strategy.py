@@ -363,7 +363,7 @@ def _build_opp_from_side(
     if spread > max_spread or spread < 0.0:
         return None
     if risk_tier == "convex":
-        if fair_prob < 0.05 or sb.best_ask > 0.35:
+        if fair_prob < 0.05 or sb.best_ask > 0.35 or sb.best_bid < 0.015 or sb.best_ask < 0.018:
             return None
         max_entry = min(0.35, fair_prob * 0.80)
         px_str = passive_buy_price(sb.best_bid, sb.best_ask, sb.price_increment, max_price=max_entry)
