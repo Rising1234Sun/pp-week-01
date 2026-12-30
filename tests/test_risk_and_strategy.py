@@ -16,6 +16,8 @@ from bot.config import (
     PROFILE_ALPHA_CONVEX_BARBELL,
     PROFILE_ALPHA_NO_CUBA,
     PROFILE_ALPHA_QUANT_MM,
+    PROFILE_ALPHA_STRIKER_BREAKOUT,
+    PROFILE_ALPHA_STRIKER_CORRIDOR,
     PROFILE_ALPHA_TRI_CORE,
     PROFILE_ALPHA_VWAP_CORE,
     PROFILE_ALPHA_VWAP_NO_CUBA,
@@ -653,6 +655,68 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             state=st_tick, now_ts=self.now_ts + 120, profile=PROFILE_ALPHA_CLEAN_SPRINT,
         )
         self.assertTrue(any(a.kind == "SELL_MARKET" and a.symbol == m_btc50.yes.symbol for a in acts_drop2))
+
+    def test_v10_post_midnight_strikers_gate_and_catalyst_band(self) -> None:
+        """硬断言 V10：午夜门禁前 0 委托 + 0.30-0.96 催化区间 + 跨窗催化锚点 + 禁用近障碍量化洗盘止损。"""
+        pre_midnight_ts = datetime(2026, 12, 30, 23, 45, 0, tzinfo=timezone.utc).timestamp()
+        post_midnight_ts = datetime(2026, 12, 31, 0, 5, 0, tzinfo=timezone.utc).timestamp()
+
+        m_eu = make_market(
+            "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119",
+            "EU country blames Russia for new sabotage attack by December 31, 2026?",
+            0.34, 0.38, 0.62, 0.66, tick="0.01", vol_24h=70_000.0,
+            yes_bids=((0.34, 5000.0),), no_bids=((0.62, 5000.0),),
+            end_iso="2027-01-01T04:59:00Z",
+        )
+        m_cuba_jan5 = make_market(
+            "us-x-cuba-effective-ceasefire-continues-through-january-5-2027",
+            "US x Cuba effective ceasefire continues through January 5, 2027?",
+            0.79, 0.81, 0.19, 0.21, tick="0.01", vol_24h=95_000.0,
+            yes_bids=((0.79, 12000.0),),
+            end_iso="2027-01-06T04:59:00Z",
+        )
+        m_btc50 = make_market(
+            "will-bitcoin-reach-50k-in-december-2026-from-december-28",
+            "Will Bitcoin reach $50,000 in December?",
+            0.90, 0.92, 0.08, 0.10, tick="0.01", vol_24h=140_000.0,
+            yes_bids=((0.90, 15000.0),), no_bids=((0.08, 5000.0),),
+            end_iso="2027-01-01T05:00:00Z",
+        )
+        snaps = {"BTC": CryptoVolSnapshot(spot=49700.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
+        mkts = [m_eu, m_cuba_jan5, m_btc50]
+
+        # 1. 午夜门禁前（23:45Z）严格返回空机会与空动作
+        for prof in (PROFILE_ALPHA_STRIKER_BREAKOUT, PROFILE_ALPHA_STRIKER_CORRIDOR):
+            self.assertEqual(evaluate_opportunities(mkts, snaps, pre_midnight_ts, "DEPLOY", profile=prof), [])
+            acts_pre = enforce_risk_caps_and_plan(
+                equity=100_000.0, cash=100_000.0, positions={}, open_orders=[],
+                markets=mkts, opportunities=[], crypto_snaps=snaps, regime="DEPLOY", window_fills=0,
+                state={}, now_ts=pre_midnight_ts, profile=prof,
+            )
+            self.assertEqual(acts_pre, [])
+
+        # 2. 午夜门禁后（00:05Z）：Breakout 买 EU NO + Cuba Jan5 YES + BTC 50k YES；Corridor 买 EU YES + Cuba Jan5 YES + BTC 50k NO
+        opps_h = evaluate_opportunities(mkts, snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT)
+        by_slug_h = {o.slug: o for o in opps_h}
+        self.assertEqual(by_slug_h[m_eu.slug].side, "NO")
+        self.assertEqual(by_slug_h[m_cuba_jan5.slug].side, "YES")
+        self.assertEqual(by_slug_h[m_btc50.slug].side, "YES")
+
+        opps_i = evaluate_opportunities(mkts, snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
+        by_slug_i = {o.slug: o for o in opps_i}
+        self.assertEqual(by_slug_i[m_eu.slug].side, "YES")
+        self.assertEqual(by_slug_i[m_cuba_jan5.slug].side, "YES")
+        self.assertEqual(by_slug_i[m_btc50.slug].side, "NO")
+
+        # 3. 锋线轨道显式锚点禁用 2c 加密量化洗盘止损（BTC 回撤 $600 不触发 SELL_MARKET）
+        pos_50 = {m_btc50.yes.symbol: Position(m_btc50.yes.symbol, 5000.0, "5000", 0.91, 4550.0, 0.90, 4500.0, -50.0)}
+        snaps_dip = {"BTC": CryptoVolSnapshot(spot=49100.0, realized_vol_30d=0.55, implied_vol_atm=0.55)}
+        acts_hold = enforce_risk_caps_and_plan(
+            equity=100_000.0, cash=95_000.0, positions=pos_50, open_orders=[],
+            markets=[m_btc50], opportunities=[], crypto_snaps=snaps_dip, regime="DEPLOY", window_fills=20,
+            state={}, now_ts=post_midnight_ts, profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
+        )
+        self.assertFalse(any(a.kind == "SELL_MARKET" for a in acts_hold))
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""

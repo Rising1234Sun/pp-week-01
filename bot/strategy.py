@@ -161,6 +161,8 @@ def evaluate_opportunities(
     ornn_histories: dict[str, list[tuple[str, float]]] | None = None,
 ) -> list[Opportunity]:
     """融合策略 A1(加密障碍期权) + 策略 A2(Ornn 官方算力指数实时闭式定价) + 策略 B(轨道主线 + Wave-2)。"""
+    if profile.start_after_ts > 0.0 and now_ts < profile.start_after_ts:
+        return []
     window_end_ts = WINDOW_END.timestamp()
     opps: list[Opportunity] = []
     ornn_map = ornn_histories or {}
@@ -168,7 +170,12 @@ def evaluate_opportunities(
     for m in markets:
         if m.slug in TOXIC_SLUGS:
             continue
-        if m.end_ts <= now_ts + 1800.0 or m.end_ts > window_end_ts:
+        is_explicit_post_win = (
+            profile.allow_post_window_catalysts
+            and m.slug in profile.anchors
+            and m.end_ts <= window_end_ts + 35.0 * 86400.0
+        )
+        if m.end_ts <= now_ts + 1800.0 or (m.end_ts > window_end_ts and not is_explicit_post_win):
             continue
         if m.volume_24h < MIN_24H_VOLUME_USD:
             continue
@@ -180,9 +187,9 @@ def evaluate_opportunities(
         days_left = max(0.25, (m.end_ts - now_ts) / 86400.0)
         t_years = days_left / 365.0
 
-        # 0-pre. 显式非对称正 EV 凸性锚点（仅在 convex_barbell 轨道配置，优先于保守波动率/Ornn 拦截）
+        # 0-pre. 显式非对称正 EV 凸性/催化锚点（优先于通用加密/Ornn 拦截与 24h 异动熔断）
         explicit_anchor = profile.anchors.get(m.slug)
-        if explicit_anchor is not None and explicit_anchor.risk_tier == "convex":
+        if explicit_anchor is not None and explicit_anchor.risk_tier in ("convex", "catalyst"):
             if regime == "DEPLOY":
                 sb = m.yes if explicit_anchor.side == "YES" else m.no
                 opp = _build_opp_from_side(
@@ -195,10 +202,11 @@ def evaluate_opportunities(
                     base_cap=min(explicit_anchor.target_frac, profile.max_single_event_frac),
                     max_event_cap=profile.max_single_event_frac,
                     priority=explicit_anchor.priority,
-                    risk_tier="convex",
-                    source=f"{profile.name}_convex",
+                    risk_tier=explicit_anchor.risk_tier,
+                    source=f"{profile.name}_{explicit_anchor.risk_tier}",
                     min_edge=0.008,
-                    min_ann_yield=1.00,
+                    min_ann_yield=0.50 if explicit_anchor.risk_tier == "catalyst" else 1.00,
+                    max_spread=profile.max_entry_spread,
                 )
                 if opp is not None:
                     opps.append(opp)
@@ -292,6 +300,7 @@ def evaluate_opportunities(
                 source=f"{profile.name}_anchor",
                 min_edge=MIN_NET_EDGE_PASSIVE,
                 min_ann_yield=MIN_ANN_YIELD_CARRY,
+                max_spread=profile.max_entry_spread,
             )
             if opp is not None:
                 opps.append(opp)
@@ -346,11 +355,12 @@ def _build_opp_from_side(
     source: str,
     min_edge: float,
     min_ann_yield: float,
+    max_spread: float = MAX_ENTRY_SPREAD,
 ) -> Opportunity | None:
     if sb.best_bid is None or sb.best_ask is None:
         return None
     spread = sb.best_ask - sb.best_bid
-    if spread > MAX_ENTRY_SPREAD or spread < 0.0:
+    if spread > max_spread or spread < 0.0:
         return None
     if risk_tier == "convex":
         if fair_prob < 0.05 or sb.best_ask > 0.35:
@@ -365,6 +375,42 @@ def _build_opp_from_side(
             return None
         yld = (1.0 - p_entry) / max(1e-6, p_entry)
         ann_yld = yld * (365.0 / days_left)
+        target_frac = min(base_cap, max_event_cap)
+        return Opportunity(
+            slug=m.slug,
+            question=m.question,
+            theme=theme,
+            side=side,
+            symbol=sb.symbol,
+            price_increment=sb.price_increment,
+            best_bid=sb.best_bid,
+            best_ask=sb.best_ask,
+            passive_price=p_entry,
+            fair_prob=fair_prob,
+            edge=edge,
+            ann_yield=ann_yld,
+            days_left=days_left,
+            target_frac=target_frac,
+            priority=priority,
+            risk_tier=risk_tier,
+            source=source,
+        )
+
+    if risk_tier == "catalyst":
+        if fair_prob < 0.30 or sb.best_ask > 0.965:
+            return None
+        max_entry = fair_prob - min_edge
+        px_str = passive_buy_price(sb.best_bid, sb.best_ask, sb.price_increment, max_price=max_entry)
+        if px_str is None:
+            return None
+        p_entry = float(px_str)
+        edge = fair_prob - p_entry
+        if edge < min_edge:
+            return None
+        yld = (1.0 - p_entry) / max(1e-6, p_entry)
+        ann_yld = yld * (365.0 / days_left)
+        if ann_yld < min_ann_yield:
+            return None
         target_frac = min(base_cap, max_event_cap)
         return Opportunity(
             slug=m.slug,
@@ -490,6 +536,10 @@ def enforce_risk_caps_and_plan(
             if oid:
                 actions.append(PlannedAction(kind="CANCEL", symbol=str(o.get("symbol") or ""), reason="final_lock_cancel", order_id=oid))
         return actions
+
+    # 1b. 午夜切段门禁：未到配置开仓时刻前严禁产生任何委托，锁死前序切段 0% 回撤
+    if profile.start_after_ts > 0.0 and now_ts < profile.start_after_ts:
+        return []
 
     opp_by_sym = {o.symbol: o for o in opportunities}
     mm_symbols: dict[str, tuple[BinaryMarket, SideBook]] = {}
@@ -720,8 +770,9 @@ def enforce_risk_caps_and_plan(
             continue
 
         # 2c-bis. Ornn 官方算力指数实时量化止损（仅保护高胜率主仓 avg>=0.45；防单周期噪声，需 >=5¢ 负偏且双确认，>=25¢ 崩盘立即止损）
+        skip_quant_stop = profile.disable_quant_stop_on_anchors and (m.slug in profile.anchors)
         ospec = parse_ornn_avg_contract(m.question)
-        if pos.avg_cost >= 0.45 and ospec is not None and ornn_histories and ospec.gpu in ornn_histories:
+        if not skip_quant_stop and pos.avg_cost >= 0.45 and ospec is not None and ornn_histories and ospec.gpu in ornn_histories:
             ym_prefix = f"{ospec.year:04d}-{ospec.month:02d}-"
             mvals = [v for d, v in ornn_histories[ospec.gpu] if d.startswith(ym_prefix)]
             p_yes_o = fair_yes_prob_ornn_monthly_avg(ospec, mvals)
@@ -750,7 +801,7 @@ def enforce_risk_caps_and_plan(
 
         # 2c. 加密货币实时障碍逼近预警止损（仅保护高胜率主仓 avg>=0.45；防微小波动市价洗盘，需 >=6¢ 负偏且双确认，>=25¢ 暴跌立即止损）
         cspec = parse_crypto_contract(m.question, m.description)
-        if pos.avg_cost >= 0.45 and cspec is not None and cspec.asset in crypto_snaps:
+        if not skip_quant_stop and pos.avg_cost >= 0.45 and cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
             days_left = max(0.05, (m.end_ts - now_ts) / 86400.0)
             fair_side = fair_side_prob_crypto(cspec, side_name, snap.spot, days_left / 365.0, snap.realized_vol_30d, snap.implied_vol_atm)
@@ -775,8 +826,10 @@ def enforce_risk_caps_and_plan(
             else:
                 stop_strikes[f"{sym}:crypto"] = 0
 
-        # 2d. 突发基本面恶化双确认止损（低价凸性期权 avg<0.45 持有博弈赔率不按 12% 噪点误止损；核心高胜率仓位跌超 12% 双确认止损并 6h 冷却）
-        if pos.avg_cost >= 0.45 and mid_px <= pos.avg_cost * (1.0 - STOP_LOSS_DROP_FRAC):
+        # 2d. 突发基本面恶化双确认止损（低价凸性期权 avg<0.45 不按噪点止损；催化锚点放宽至 -30% 防 5¢ 盘口误止损；其余核心仓跌超 12% 双确认止损）
+        is_catalyst_anchor = m.slug in profile.anchors and profile.anchors[m.slug].risk_tier == "catalyst"
+        sl_drop_frac = 0.30 if is_catalyst_anchor else STOP_LOSS_DROP_FRAC
+        if pos.avg_cost >= 0.45 and mid_px <= pos.avg_cost * (1.0 - sl_drop_frac):
             stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
             if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
                 stop_strikes[sym] = 0
@@ -1061,10 +1114,10 @@ def enforce_risk_caps_and_plan(
             )
             allow_alpha_cross = (
                 not profile.passive_only
-                and opp.risk_tier in ("alpha", "quant_crypto", "wave2")
+                and opp.risk_tier in ("alpha", "catalyst", "quant_crypto", "wave2")
                 and waited >= ALPHA_CROSS_WAIT_SEC
-                and (opp.best_ask - opp.best_bid) <= ALPHA_CROSS_MAX_SPREAD + 1e-9
-                and net_cross_edge >= ALPHA_CROSS_MIN_NET_EDGE
+                and (opp.best_ask - opp.best_bid) <= ((0.020 if opp.risk_tier == "catalyst" else ALPHA_CROSS_MAX_SPREAD) + 1e-9)
+                and net_cross_edge >= (0.025 if opp.risk_tier == "catalyst" else ALPHA_CROSS_MIN_NET_EDGE)
                 and net_cross_edge >= 2.5 * taker_f
                 and q_ask_f > cur_max_lp + 1e-9
                 and (now_ts - reprice_ts_map.get(opp.symbol, 0.0)) >= REPRICE_COOLDOWN_SEC

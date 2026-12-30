@@ -89,7 +89,7 @@ class AnchorSpec:
     fair_prob: float   # 外部信息核验后的保守真实胜率
     target_frac: float # 目标权益占比（受当前 Profile 单事件/主题硬上限约束）
     priority: int      # 优先级（越小越优先）
-    risk_tier: str     # "alpha" | "bond"
+    risk_tier: str     # "alpha" | "bond" | "catalyst" | "convex"
 
 
 @dataclass(frozen=True)
@@ -108,6 +108,10 @@ class StrategyProfile:
     max_vwap_slip_alpha: float = 0.010
     max_vwap_slip_bond: float = 0.005
     allow_crypto_bond_filler: bool = False
+    start_after_ts: float = 0.0
+    allow_post_window_catalysts: bool = False
+    max_entry_spread: float = MAX_ENTRY_SPREAD
+    disable_quant_stop_on_anchors: bool = False
 
 
 # 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI/伊朗主线 + 22% 零费做市激活闲置现金 + Wave-2
@@ -289,6 +293,70 @@ PROFILE_ALPHA_CONVEX_BARBELL = StrategyProfile(
     },
 )
 
+# 轨道 H（V10 午夜后净分切段突破锋线号 mapleline-desk）：
+# 严格 2026-12-31 00:02Z 后开仓（前 5 段锁死 0% 回撤），押注 BTC 上破 $50k/$52.5k + EU 破坏条款 NO + 美古/以伊停火收敛
+PROFILE_ALPHA_STRIKER_BREAKOUT = StrategyProfile(
+    name="alpha_striker_breakout",
+    max_single_event_frac=0.20,
+    max_cluster_frac=0.44,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset(),
+    mm_budget_frac=0.0,
+    recycle_legacy=False,
+    passive_only=False,
+    mm_per_symbol_frac=0.0,
+    mm_cluster_cap_frac=0.0,
+    max_vwap_slip_alpha=0.032,
+    max_vwap_slip_bond=0.006,
+    allow_crypto_bond_filler=False,
+    start_after_ts=datetime(2026, 12, 31, 0, 2, 0, tzinfo=timezone.utc).timestamp(),
+    allow_post_window_catalysts=True,
+    max_entry_spread=0.048,
+    disable_quant_stop_on_anchors=True,
+    anchors={
+        "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.84, 0.16, 1, "catalyst"),
+        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.28, 0.07, 1, "convex"),
+        "will-bitcoin-reach-50k-in-december-2026-from-december-28": AnchorSpec("YES", 0.955, 0.18, 2, "catalyst"),
+        "us-x-cuba-effective-ceasefire-continues-through-january-5-2027": AnchorSpec("YES", 0.91, 0.18, 2, "catalyst"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.975, 0.16, 3, "catalyst"),
+        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.965, 0.14, 4, "catalyst"),
+        "elon-musk-of-tweets-december-25-january-1-2027-220-239": AnchorSpec("NO", 0.993, 0.05, 6, "alpha"),
+        "elon-musk-of-tweets-december-25-january-1-2027-200-219": AnchorSpec("NO", 0.9995, 0.04, 8, "bond"),
+    },
+)
+
+# 轨道 I（V10 午夜后净分切段正交走廊号 rowanline-desk）：
+# 严格 2026-12-31 00:04Z 后开仓，正交覆盖 BTC $50k 遇阻/回踩 $47.5k + BTC <$52.5k NO + EU 破坏归因 YES 对冲 + 深盘停火收敛
+PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
+    name="alpha_striker_corridor",
+    max_single_event_frac=0.20,
+    max_cluster_frac=0.44,
+    max_total_deploy_frac=0.96,
+    excluded_themes=frozenset(),
+    mm_budget_frac=0.0,
+    recycle_legacy=False,
+    passive_only=False,
+    mm_per_symbol_frac=0.0,
+    mm_cluster_cap_frac=0.0,
+    max_vwap_slip_alpha=0.032,
+    max_vwap_slip_bond=0.006,
+    allow_crypto_bond_filler=False,
+    start_after_ts=datetime(2026, 12, 31, 0, 4, 0, tzinfo=timezone.utc).timestamp(),
+    allow_post_window_catalysts=True,
+    max_entry_spread=0.048,
+    disable_quant_stop_on_anchors=True,
+    anchors={
+        "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("YES", 0.54, 0.14, 1, "catalyst"),
+        "will-bitcoin-reach-50k-in-december-2026-from-december-28": AnchorSpec("NO", 0.22, 0.06, 1, "convex"),
+        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("YES", 0.26, 0.06, 1, "convex"),
+        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("NO", 0.935, 0.18, 2, "catalyst"),
+        "us-x-cuba-effective-ceasefire-continues-through-january-5-2027": AnchorSpec("YES", 0.91, 0.16, 2, "catalyst"),
+        "miguel-diaz-canel-out-as-leader-of-cuba-by-january-31-2027": AnchorSpec("NO", 0.93, 0.14, 3, "catalyst"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.975, 0.16, 3, "catalyst"),
+        "elon-musk-of-tweets-december-25-january-1-2027-200-219": AnchorSpec("NO", 0.9995, 0.05, 8, "bond"),
+    },
+)
+
 PROFILES: dict[str, StrategyProfile] = {
     "alpha_no_cuba": PROFILE_ALPHA_NO_CUBA,
     "alpha_tri_core": PROFILE_ALPHA_TRI_CORE,
@@ -297,6 +365,8 @@ PROFILES: dict[str, StrategyProfile] = {
     "alpha_vwap_no_cuba": PROFILE_ALPHA_VWAP_NO_CUBA,
     "alpha_clean_sprint": PROFILE_ALPHA_CLEAN_SPRINT,
     "alpha_convex_barbell": PROFILE_ALPHA_CONVEX_BARBELL,
+    "alpha_striker_breakout": PROFILE_ALPHA_STRIKER_BREAKOUT,
+    "alpha_striker_corridor": PROFILE_ALPHA_STRIKER_CORRIDOR,
 }
 
 # 向后兼容默认锚点引用
