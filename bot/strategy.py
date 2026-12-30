@@ -519,10 +519,11 @@ def enforce_risk_caps_and_plan(
             continue
         info = market_by_sym.get(sym)
         if not info:
-            # 平台切为 close_only 后标的会从开放列表消失：若实盘标价跌穿均价 28%（且非低价凸性期权），仍执行双确认紧急止损兜底
-            if pos.avg_cost >= 0.45 and pos.mark_price is not None and pos.mark_price <= pos.avg_cost * 0.72:
+            # 平台切为 close_only 或外盘暂缺时，pos.mark_price 含大仓位薄盘口清算 VWAP 虚跌（如真实价 0.87 虚标 0.59）
+            # 仅当真实崩盘归零前兆（mark <= min(0.22, avg_cost * 0.25)）且连续 3 周期确认时才市价止损，严防薄盘口误斩赢家
+            if pos.avg_cost >= 0.45 and pos.mark_price is not None and pos.mark_price <= min(0.22, pos.avg_cost * 0.25):
                 stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
-                if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
+                if stop_strikes[sym] >= (STOP_LOSS_CONFIRM_TICKS + 1):
                     stop_strikes[sym] = 0
                     stopped_until[sym] = now_ts + 6 * 3600.0
                     for so in open_sell_orders_by_sym.get(sym, []):

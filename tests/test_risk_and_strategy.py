@@ -525,21 +525,35 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
 
     def test_v9_close_only_stop_mm_disable_and_convex_barbell(self) -> None:
         """硬断言 V9：close_only 双确认兜底止损 + 禁用 MM 自动撤买单并保本下调卖单 + 防接飞刀 + 轨道 F/G 行为正确。"""
-        # 1. close_only 持仓从开放合约消失后，跌破 72% 连续两周期触发紧急止损
+        # 1. close_only 持仓薄盘口 VWAP 虚标(0.60)严禁误斩；仅真实崩盘跌穿 0.22 连续三周期才触发紧急止损
         st: dict = {}
-        pos_co = Position("CLOSE_ONLY_AI_YES.POLYMARKET", 1000.0, "1000", 0.90, 900.0, 0.62, 620.0, -280.0)
+        pos_vwap_glitch = Position("CLOSE_ONLY_AI_YES.POLYMARKET", 1000.0, "1000", 0.90, 900.0, 0.59, 590.0, -310.0)
+        for step in range(4):
+            ag = enforce_risk_caps_and_plan(
+                equity=99_000.0, cash=90_000.0, positions={pos_vwap_glitch.symbol: pos_vwap_glitch}, open_orders=[],
+                markets=[], opportunities=[], crypto_snaps={}, regime="DEPLOY", window_fills=20,
+                state=st, now_ts=self.now_ts + step * 60.0, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
+            )
+            self.assertEqual(ag, [])
+        pos_co = Position("CLOSE_ONLY_AI_YES.POLYMARKET", 1000.0, "1000", 0.90, 900.0, 0.18, 180.0, -720.0)
         a1 = enforce_risk_caps_and_plan(
             equity=99_000.0, cash=90_000.0, positions={pos_co.symbol: pos_co}, open_orders=[],
             markets=[], opportunities=[], crypto_snaps={}, regime="DEPLOY", window_fills=20,
-            state=st, now_ts=self.now_ts, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
+            state=st, now_ts=self.now_ts + 300.0, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
         )
         self.assertEqual(a1, [])
         a2 = enforce_risk_caps_and_plan(
             equity=99_000.0, cash=90_000.0, positions={pos_co.symbol: pos_co}, open_orders=[],
             markets=[], opportunities=[], crypto_snaps={}, regime="DEPLOY", window_fills=20,
-            state=st, now_ts=self.now_ts + 60.0, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
+            state=st, now_ts=self.now_ts + 360.0, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
         )
-        self.assertTrue(any(a.kind == "SELL_MARKET" and "close_only_emergency_stop" in a.reason for a in a2))
+        self.assertEqual(a2, [])
+        a3 = enforce_risk_caps_and_plan(
+            equity=99_000.0, cash=90_000.0, positions={pos_co.symbol: pos_co}, open_orders=[],
+            markets=[], opportunities=[], crypto_snaps={}, regime="DEPLOY", window_fills=20,
+            state=st, now_ts=self.now_ts + 420.0, profile=PROFILE_ALPHA_VWAP_NO_CUBA,
+        )
+        self.assertTrue(any(a.kind == "SELL_MARKET" and "close_only_emergency_stop" in a.reason for a in a3))
 
         # 2. Desk E (mm_budget_frac=0) 撤销在途 MM 买单，并将 Fed 0.900001 的 0.91 卖单精准下调至 0.90 保本离场
         m_fed = make_market(
