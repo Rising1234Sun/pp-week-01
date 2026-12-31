@@ -163,6 +163,11 @@ def run_cycle(
 
     NON_URGENT_REPRICE_REASONS = {"reprice_chase_bid", "upgrade_smart_cross", "mm_reprice_1tick"}
     max_buys_per_cycle = 3 if (profile.name == "alpha_striker_breakout" or window_fills < MIN_FILLS_TARGET) else 1
+    max_post_attempts = max_buys_per_cycle + 2
+    vol_cap_until: dict[str, float] = state.setdefault("vol_cap_until", {})
+    for sym_k in list(vol_cap_until.keys()):
+        if float(vol_cap_until.get(sym_k, 0.0)) <= now_ts:
+            vol_cap_until.pop(sym_k, None)
 
     executed: list[dict[str, Any]] = []
     if dry_run:
@@ -174,6 +179,8 @@ def run_cycle(
         reprice_syms_order: list[str] = []
         for act in actions:
             if act.kind == "CANCEL" and act.reason in NON_URGENT_REPRICE_REASONS:
+                if now_ts < float(vol_cap_until.get(act.symbol, 0.0)):
+                    continue
                 if act.symbol not in reprice_cancels_by_sym:
                     reprice_syms_order.append(act.symbol)
                 reprice_cancels_by_sym.setdefault(act.symbol, []).append(act)
@@ -184,18 +191,21 @@ def run_cycle(
         reprice_buys_by_sym: dict[str, list[Any]] = {}
         for act in actions:
             if act.kind in ("BUY_LIMIT", "BUY_MARKET"):
+                if now_ts < float(vol_cap_until.get(act.symbol, 0.0)):
+                    continue
                 if act.symbol in reprice_cancels_by_sym:
                     reprice_buys_by_sym.setdefault(act.symbol, []).append(act)
                 else:
                     fresh_buys.append(act)
 
-        buy_attempts = 0
+        placed_buys = 0
+        post_attempts = 0
         rate_limited_abort = False
 
         def _exec_order_action(act: Any, *, count_buy: bool) -> None:
-            nonlocal buy_attempts, rate_limited_abort
+            nonlocal placed_buys, post_attempts, rate_limited_abort
             if count_buy:
-                buy_attempts += 1
+                post_attempts += 1
             rej: list[str] = []
             try:
                 if act.kind == "CANCEL" and act.order_id:
@@ -216,10 +226,14 @@ def run_cycle(
                         reject_reasons=rej,
                     )
                     if resp:
+                        if count_buy:
+                            placed_buys += 1
                         ord_obj = resp.get("order") or {}
                         executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "lp": act.limit_price, "status": ord_obj.get("status"), "reason": act.reason})
                         time.sleep(1.2)
                     else:
+                        if any(r.startswith("volume_cap_full") for r in rej):
+                            vol_cap_until[act.symbol] = now_ts + 1800.0
                         executed.append({"kind": act.kind, "symbol": act.symbol, "status": "skipped", "detail": ";".join(rej)[:160], "reason": act.reason})
                 elif act.kind in ("BUY_MARKET", "SELL_MARKET"):
                     side = "buy" if act.kind == "BUY_MARKET" else "sell"
@@ -235,10 +249,14 @@ def run_cycle(
                         reject_reasons=rej,
                     )
                     if resp:
+                        if count_buy:
+                            placed_buys += 1
                         ord_obj = resp.get("order") or {}
                         executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "status": ord_obj.get("status"), "reason": act.reason})
                         time.sleep(1.2)
                     else:
+                        if any(r.startswith("volume_cap_full") for r in rej):
+                            vol_cap_until[act.symbol] = now_ts + 1800.0
                         executed.append({"kind": act.kind, "symbol": act.symbol, "status": "skipped", "detail": ";".join(rej)[:160], "reason": act.reason})
             except Exception as exc:
                 err_str = str(exc)
@@ -250,17 +268,17 @@ def run_cycle(
             _exec_order_action(act, count_buy=False)
 
         for act in fresh_buys:
-            if rate_limited_abort or buy_attempts >= max_buys_per_cycle:
+            if rate_limited_abort or placed_buys >= max_buys_per_cycle or post_attempts >= max_post_attempts:
                 break
             _exec_order_action(act, count_buy=True)
 
         for sym in reprice_syms_order:
-            if rate_limited_abort or buy_attempts >= max_buys_per_cycle:
+            if rate_limited_abort or placed_buys >= max_buys_per_cycle or post_attempts >= max_post_attempts:
                 break
             for c_act in reprice_cancels_by_sym.get(sym, []):
                 _exec_order_action(c_act, count_buy=False)
             for b_act in reprice_buys_by_sym.get(sym, []):
-                if rate_limited_abort or buy_attempts >= max_buys_per_cycle:
+                if rate_limited_abort or placed_buys >= max_buys_per_cycle or post_attempts >= max_post_attempts:
                     break
                 _exec_order_action(b_act, count_buy=True)
 

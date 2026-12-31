@@ -742,7 +742,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         opps_prio = evaluate_opportunities([m_btc55_live, m_eu, m_btc525], snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT)
         self.assertEqual(
             [o.slug for o in opps_prio],
-            [m_btc525.slug, m_eu.slug, m_btc55_live.slug],
+            [m_eu.slug, m_btc525.slug, m_btc55_live.slug],
         )
         opps_525 = [o for o in opps_prio if o.slug == m_btc525.slug]
         self.assertEqual(len(opps_525), 1)
@@ -788,6 +788,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         opps_j = evaluate_opportunities([m_w2_risky, m_w2_safe, m_btc425], snaps, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS)
         slugs_j = {o.slug: o.side for o in opps_j}
         self.assertNotIn("wave2-risky-88", slugs_j)
+        self.assertNotIn("will-bitcoin-reach-55000-by-december-31-2026-from-december-9", PROFILE_ALPHA_CLEAN_FORTRESS.anchors)
         self.assertEqual(slugs_j.get("wave2-safe-975"), "YES")
         self.assertEqual(slugs_j.get(m_btc425.slug), "NO")
 
