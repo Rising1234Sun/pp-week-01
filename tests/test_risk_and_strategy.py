@@ -713,7 +713,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
 
         opps_i = evaluate_opportunities(mkts, snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
         by_slug_i = {o.slug: o for o in opps_i}
-        self.assertEqual(by_slug_i[m_eu.slug].side, "YES")
+        self.assertEqual(by_slug_i[m_eu.slug].side, "NO")
         self.assertNotIn(m_cuba_jan5.slug, by_slug_i)
         self.assertEqual(by_slug_i[m_btc475.slug].side, "YES")
         self.assertNotIn(m_dead_50.slug, by_slug_i)
@@ -925,6 +925,16 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             state={}, now_ts=post_j_ts, profile=PROFILE_ALPHA_CLEAN_FORTRESS,
         )
         self.assertFalse(any(a.kind == "SELL_MARKET" for a in acts_j_hold))
+
+        # 3. V10.10 独立日回撤冻结线：锋线轨道 H/I 允许日内 -10% 催化波动不冻结，堡垒 J 严守 -2.5% 冻结
+        self.assertEqual(
+            determine_regime(post_j_ts, 93_900.0, 100_000.0, {}, dd_freeze_frac=PROFILE_ALPHA_STRIKER_BREAKOUT.dd_freeze_frac),
+            "DEPLOY",
+        )
+        self.assertEqual(
+            determine_regime(post_j_ts, 93_900.0, 100_000.0, {}, dd_freeze_frac=PROFILE_ALPHA_CLEAN_FORTRESS.dd_freeze_frac),
+            "DD_FREEZE",
+        )
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""

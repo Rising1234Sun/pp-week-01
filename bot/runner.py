@@ -156,7 +156,7 @@ def run_cycle(
                 and pos.mark_price < sb_pos.best_bid * 0.85
             ):
                 regime_equity += max(0.0, pos.qty * sb_pos.best_bid - pos.market_value)
-    regime = determine_regime(now_ts, regime_equity, day_open_equity, lb_summary)
+    regime = determine_regime(now_ts, regime_equity, day_open_equity, lb_summary, dd_freeze_frac=profile.dd_freeze_frac)
     opps = evaluate_opportunities(markets, crypto_snaps, now_ts, regime, profile=profile, ornn_histories=ornn_histories)
     actions = enforce_risk_caps_and_plan(
         equity=equity,
@@ -182,7 +182,7 @@ def run_cycle(
     NON_URGENT_REPRICE_REASONS = {"reprice_chase_bid", "upgrade_smart_cross", "mm_reprice_1tick"}
     if profile.name == "alpha_striker_breakout" or window_fills < MIN_FILLS_TARGET:
         max_buys_per_cycle = 3
-    elif profile.name == "alpha_clean_fortress":
+    elif profile.name in ("alpha_clean_fortress", "alpha_striker_corridor"):
         max_buys_per_cycle = 2
     else:
         max_buys_per_cycle = 1

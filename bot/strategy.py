@@ -101,6 +101,7 @@ def determine_regime(
     equity: float,
     day_open_equity: float,
     lb_summary: dict[str, Any],
+    dd_freeze_frac: float = DAILY_DD_FREEZE_FRAC,
 ) -> str:
     """榜单真值与 UTC 切段感知状态机：FINAL_LOCK / DEFEND_LEAD / DD_FREEZE / DEPLOY。"""
     window_end_ts = WINDOW_END.timestamp()
@@ -109,7 +110,7 @@ def determine_regime(
         return "FINAL_LOCK"
 
     day_ret = (equity - day_open_equity) / day_open_equity if day_open_equity > 0 else 0.0
-    if day_ret <= DAILY_DD_FREEZE_FRAC:
+    if day_ret <= dd_freeze_frac:
         return "DD_FREEZE"
 
     # UTC 00:00 切段防回撤守卫：当日大赚 >= +2% 时，切段前 15 分钟暂缓新开中风险仓

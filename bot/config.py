@@ -114,6 +114,7 @@ class StrategyProfile:
     disable_quant_stop_on_anchors: bool = False
     wave2_min_mid: float = 0.86
     bypass_vwap_cap: bool = False
+    dd_freeze_frac: float = DAILY_DD_FREEZE_FRAC
 
 
 # 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI/伊朗主线 + 22% 零费做市激活闲置现金 + Wave-2
@@ -320,6 +321,7 @@ PROFILE_ALPHA_STRIKER_BREAKOUT = StrategyProfile(
     max_entry_spread=0.048,
     disable_quant_stop_on_anchors=True,
     bypass_vwap_cap=True,
+    dd_freeze_frac=-0.10,
     anchors={
         "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.15, 1, "catalyst"),
         "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.635, 0.15, 2, "catalyst"),
@@ -356,14 +358,17 @@ PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
     allow_post_window_catalysts=False,
     max_entry_spread=0.048,
     disable_quant_stop_on_anchors=True,
+    bypass_vwap_cap=True,
+    dd_freeze_frac=-0.10,
     anchors={
-        "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("YES", 0.54, 0.14, 1, "catalyst"),
-        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("YES", 0.28, 0.08, 1, "convex"),
-        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("NO", 0.935, 0.18, 2, "catalyst"),
-        "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.994, 0.14, 3, "catalyst"),
-        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.975, 0.16, 3, "catalyst"),
-        "will-bitcoin-dip-to-45k-in-december-2026-from-december-23": AnchorSpec("NO", 0.992, 0.06, 4, "alpha"),
-        "elon-musk-of-tweets-december-25-january-1-2027-200-219": AnchorSpec("NO", 0.9995, 0.05, 8, "bond"),
+        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("NO", 0.78, 0.20, 1, "catalyst"),
+        "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.16, 1, "catalyst"),
+        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("YES", 0.28, 0.025, 2, "convex"),
+        "will-bitcoin-reach-55k-in-december-2026": AnchorSpec("NO", 0.985, 0.16, 2, "catalyst"),
+        "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.993, 0.11, 3, "alpha"),
+        "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.993, 0.11, 3, "alpha"),
+        "will-ethereum-reach-1800-in-december-2026": AnchorSpec("NO", 0.996, 0.10, 4, "alpha"),
+        "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.994, 0.10, 5, "alpha"),
     },
 )
 
