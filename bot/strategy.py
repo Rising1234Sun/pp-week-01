@@ -737,6 +737,32 @@ def enforce_risk_caps_and_plan(
                     )
                 continue
 
+            # 跨窗/薄盘遗留仓若遭遇严重清算 VWAP 虚跌（如 real bid=0.79 但 mark=0.446），先被动挂卖一零费出货；
+            # 若 15 分钟未出清且买一仍贴近成本（>=96%），按顶档买一深度逐批拆单解锁现金，彻底消除 γ=10 午夜假回撤
+            if (
+                not is_excluded
+                and (now_ts - start_ts) >= 900.0
+                and pos.mark_price is not None
+                and sb.best_bid >= pos.avg_cost * 0.96
+                and pos.mark_price < sb.best_bid * 0.82
+            ):
+                for so in open_sell_orders_by_sym.get(sym, []):
+                    if so.get("id"):
+                        actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="legacy_vwap_cliff_tranche_cancel", order_id=str(so["id"])))
+                tranche_qty = min(pos.qty, max(MIN_ORDER_QTY, sb.min_qty, sb.bid_size))
+                actions.append(
+                    PlannedAction(
+                        kind="SELL_LIMIT",
+                        symbol=sym,
+                        reason="legacy_vwap_cliff_tranche_unlock",
+                        qty=tranche_qty,
+                        limit_price=quantize_price(sb.best_bid, sb.price_increment, round_up=False),
+                        est_price=sb.best_bid,
+                    )
+                )
+                legacy_exit_started[sym] = now_ts
+                continue
+
             if not has_open_sell:
                 # 若买一价已 >= 均价（如 Trump 0.998），直接买一落袋瞬间解锁现金（费用 < 0.01%）；否则挂卖一零费出清
                 if pos.avg_cost >= 0.990 and sb.best_bid >= pos.avg_cost:
@@ -772,7 +798,7 @@ def enforce_risk_caps_and_plan(
         # 2c-bis. Ornn 官方算力指数实时量化止损（仅保护高胜率主仓 avg>=0.45；防单周期噪声，需 >=5¢ 负偏且双确认，>=25¢ 崩盘立即止损）
         skip_quant_stop = profile.disable_quant_stop_on_anchors and (m.slug in profile.anchors)
         ospec = parse_ornn_avg_contract(m.question)
-        if not skip_quant_stop and pos.avg_cost >= 0.45 and ospec is not None and ornn_histories and ospec.gpu in ornn_histories:
+        if not skip_quant_stop and pos.cost_basis >= MIN_ORDER_NOTIONAL_USD and pos.avg_cost >= 0.45 and ospec is not None and ornn_histories and ospec.gpu in ornn_histories:
             ym_prefix = f"{ospec.year:04d}-{ospec.month:02d}-"
             mvals = [v for d, v in ornn_histories[ospec.gpu] if d.startswith(ym_prefix)]
             p_yes_o = fair_yes_prob_ornn_monthly_avg(ospec, mvals)
@@ -801,7 +827,7 @@ def enforce_risk_caps_and_plan(
 
         # 2c. 加密货币实时障碍逼近预警止损（仅保护高胜率主仓 avg>=0.45；防微小波动市价洗盘，需 >=6¢ 负偏且双确认，>=25¢ 暴跌立即止损）
         cspec = parse_crypto_contract(m.question, m.description)
-        if not skip_quant_stop and pos.avg_cost >= 0.45 and cspec is not None and cspec.asset in crypto_snaps:
+        if not skip_quant_stop and pos.cost_basis >= MIN_ORDER_NOTIONAL_USD and pos.avg_cost >= 0.45 and cspec is not None and cspec.asset in crypto_snaps:
             snap = crypto_snaps[cspec.asset]
             days_left = max(0.05, (m.end_ts - now_ts) / 86400.0)
             fair_side = fair_side_prob_crypto(cspec, side_name, snap.spot, days_left / 365.0, snap.realized_vol_30d, snap.implied_vol_atm)
@@ -826,10 +852,10 @@ def enforce_risk_caps_and_plan(
             else:
                 stop_strikes[f"{sym}:crypto"] = 0
 
-        # 2d. 突发基本面恶化双确认止损（低价凸性期权 avg<0.45 不按噪点止损；催化锚点放宽至 -30% 防 5¢ 盘口误止损；其余核心仓跌超 12% 双确认止损）
+        # 2d. 突发基本面恶化双确认止损（低价凸性期权 avg<0.45 与 <$25 碎股不按噪点止损；启用禁用量化洗盘的催化锚点放宽至 -55% 防日内针刺误止损）
         is_catalyst_anchor = m.slug in profile.anchors and profile.anchors[m.slug].risk_tier == "catalyst"
-        sl_drop_frac = 0.30 if is_catalyst_anchor else STOP_LOSS_DROP_FRAC
-        if pos.avg_cost >= 0.45 and mid_px <= pos.avg_cost * (1.0 - sl_drop_frac):
+        sl_drop_frac = (0.55 if profile.disable_quant_stop_on_anchors else 0.30) if is_catalyst_anchor else STOP_LOSS_DROP_FRAC
+        if pos.cost_basis >= MIN_ORDER_NOTIONAL_USD and pos.avg_cost >= 0.45 and mid_px <= pos.avg_cost * (1.0 - sl_drop_frac):
             stop_strikes[sym] = int(stop_strikes.get(sym, 0)) + 1
             if stop_strikes[sym] >= STOP_LOSS_CONFIRM_TICKS:
                 stop_strikes[sym] = 0
@@ -952,8 +978,9 @@ def enforce_risk_caps_and_plan(
             reprice_step = tick if tick >= 0.01 else (2.0 * tick)
             last_rp = reprice_ts_map.get(sym, 0.0)
             opp_sb = market_by_sym[sym][1] if sym in market_by_sym else None
+            opp_in_win = (market_by_sym[sym][0].end_ts <= WINDOW_END.timestamp()) if sym in market_by_sym else False
             opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
-            opp_vcap = None if (opp.risk_tier == "convex" or profile.bypass_vwap_cap) else _vwap_depth_cap_usd(opp_sb, opp_slip)
+            opp_vcap = None if (opp.risk_tier == "convex" or (profile.bypass_vwap_cap and opp_in_win)) else _vwap_depth_cap_usd(opp_sb, opp_slip)
             held_pos = positions.get(sym)
             held_opp_usd = held_pos.cost_basis if held_pos else 0.0
             falling_knife = (
@@ -1085,8 +1112,9 @@ def enforce_risk_caps_and_plan(
             continue
         single_event_cap_usd = equity * min(opp.target_frac, profile.max_single_event_frac)
         opp_sb = market_by_sym[opp.symbol][1] if opp.symbol in market_by_sym else None
+        opp_in_win = (market_by_sym[opp.symbol][0].end_ts <= WINDOW_END.timestamp()) if opp.symbol in market_by_sym else False
         opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
-        opp_vcap = None if (opp.risk_tier == "convex" or profile.bypass_vwap_cap) else _vwap_depth_cap_usd(opp_sb, opp_slip)
+        opp_vcap = None if (opp.risk_tier == "convex" or (profile.bypass_vwap_cap and opp_in_win)) else _vwap_depth_cap_usd(opp_sb, opp_slip)
         if opp_vcap is not None:
             single_event_cap_usd = min(single_event_cap_usd, opp_vcap)
         cluster_cap_usd = equity * profile.max_cluster_frac
@@ -1112,6 +1140,7 @@ def enforce_risk_caps_and_plan(
                 and q_ask_f > cur_max_lp + 1e-9
                 and (waited >= ULTRA_SAFE_WAIT_SEC or need_fast_compliance_fills)
             )
+            vcap_cross = _vwap_depth_cap_usd(opp_sb, 0.035)
             allow_alpha_cross = (
                 not profile.passive_only
                 and opp.risk_tier in ("alpha", "catalyst", "quant_crypto", "wave2")
@@ -1120,6 +1149,7 @@ def enforce_risk_caps_and_plan(
                 and net_cross_edge >= (0.025 if opp.risk_tier == "catalyst" else ALPHA_CROSS_MIN_NET_EDGE)
                 and net_cross_edge >= 2.5 * taker_f
                 and q_ask_f > cur_max_lp + 1e-9
+                and (vcap_cross is None or vcap_cross >= equity * 0.05)
                 and (now_ts - reprice_ts_map.get(opp.symbol, 0.0)) >= REPRICE_COOLDOWN_SEC
             )
             if allow_bond_cross or allow_alpha_cross:

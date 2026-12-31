@@ -258,6 +258,9 @@ class PredictedClient:
         reject_reasons: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """安全下单包装：硬锁单笔 <=18% 权益，自动处理 size_cap 折半与 volume_cap 限额降量并回传拒绝详情。"""
+        if side == "sell" and order_type == "market":
+            order_type = "limit"
+            limit_price = floor_decimal_str(max(0.01, est_price * 0.94), 2)
         max_order_usd = equity * MAX_SINGLE_ORDER_FRAC
         eff_price = max(0.001, float(limit_price) if limit_price else est_price)
         cur_qty = qty

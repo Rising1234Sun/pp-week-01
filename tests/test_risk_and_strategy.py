@@ -703,20 +703,57 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             )
             self.assertEqual(acts_pre, [])
 
-        # 2. 午夜门禁后（00:05Z）：Breakout 买 EU NO + Cuba Jan5 YES + BTC dip 47.5k NO；Corridor 买 EU YES + Cuba Jan5 YES + BTC dip 47.5k YES；已敲出死合约严禁买入
+        # 2. 午夜门禁后（00:05Z）：Breakout 买 EU NO + BTC dip 47.5k NO；Corridor 买 EU YES + BTC dip 47.5k YES；跨窗 Cuba Jan5 与已敲出死合约严禁买入
         opps_h = evaluate_opportunities(mkts, snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT)
         by_slug_h = {o.slug: o for o in opps_h}
         self.assertEqual(by_slug_h[m_eu.slug].side, "NO")
-        self.assertEqual(by_slug_h[m_cuba_jan5.slug].side, "YES")
+        self.assertNotIn(m_cuba_jan5.slug, by_slug_h)
         self.assertEqual(by_slug_h[m_btc475.slug].side, "NO")
         self.assertNotIn(m_dead_50.slug, by_slug_h)
 
         opps_i = evaluate_opportunities(mkts, snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
         by_slug_i = {o.slug: o for o in opps_i}
         self.assertEqual(by_slug_i[m_eu.slug].side, "YES")
-        self.assertEqual(by_slug_i[m_cuba_jan5.slug].side, "YES")
+        self.assertNotIn(m_cuba_jan5.slug, by_slug_i)
         self.assertEqual(by_slug_i[m_btc475.slug].side, "YES")
         self.assertNotIn(m_dead_50.slug, by_slug_i)
+
+        # 2b. V10.6 跨窗薄盘虚跌自救：Desk H 处于 DD_FREEZE 时仍立即零费挂 0.80 卖单，15 分钟后仍虚跌则按买一深度分批解锁
+        m_cuba_jan5_thin = make_market(
+            "us-x-cuba-effective-ceasefire-continues-through-january-5-2027",
+            "US x Cuba effective ceasefire continues through January 5, 2027?",
+            0.79, 0.80, 0.20, 0.21, tick="0.01", vol_24h=95_000.0,
+            yes_bids=((0.79, 650.0), (0.78, 1600.0)),
+            end_iso="2027-01-06T04:59:00Z",
+        )
+        m_cuba_jan5_thin.yes.bid_size = 650.0
+        pos_jan5 = {
+            m_cuba_jan5_thin.yes.symbol: Position(
+                m_cuba_jan5_thin.yes.symbol, 13000.0, "13000", 0.8007, 10409.1, 0.446, 5798.0, -4611.1
+            ),
+            # 碎股 (<$25 成本) 严禁触发 2d 止损刷单
+            m_btc475.yes.symbol: Position(
+                m_btc475.yes.symbol, 12.72, "12.72", 0.604, 7.68, 0.30, 3.82, -3.86
+            ),
+        }
+        st_rescue: dict = {}
+        acts_r1 = enforce_risk_caps_and_plan(
+            equity=94_500.0, cash=76_900.0, positions=pos_jan5, open_orders=[],
+            markets=[m_cuba_jan5_thin, m_btc475], opportunities=[], crypto_snaps=snaps,
+            regime="DD_FREEZE", window_fills=38, state=st_rescue, now_ts=post_midnight_ts,
+            profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
+        )
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_cuba_jan5_thin.yes.symbol and a.limit_price == "0.8" for a in acts_r1))
+        self.assertFalse(any(a.symbol == m_btc475.yes.symbol and "stop_loss" in a.reason for a in acts_r1))
+
+        acts_r2 = enforce_risk_caps_and_plan(
+            equity=94_500.0, cash=76_900.0, positions=pos_jan5,
+            open_orders=[{"id": "s_j5", "symbol": m_cuba_jan5_thin.yes.symbol, "side": "sell", "qty": "13000", "filled_qty": "0", "limit_price": "0.8"}],
+            markets=[m_cuba_jan5_thin, m_btc475], opportunities=[], crypto_snaps=snaps,
+            regime="DD_FREEZE", window_fills=38, state=st_rescue, now_ts=post_midnight_ts + 950.0,
+            profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
+        )
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_cuba_jan5_thin.yes.symbol and a.limit_price == "0.79" and a.qty == 650.0 for a in acts_r2))
 
         # 凸性档死合约硬拦截（0.001/0.002 已敲出期权绝不误买） + H 轨突破 BTC 52.5k 催化实仓不受薄买单压扁
         m_dead_cvx = make_market(
@@ -813,6 +850,22 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             exact_qty_text="8126.82313",
         )
         self.assertEqual(sent_payloads[0]["qty"], "8126.82")
+
+        # 验证 SELL_MARKET 在线路边界自动转为可成交限价卖单（防 predicted.gg no_quote 异步拒单）
+        mkt_sell_payloads: list[dict] = []
+        pc_ms = PredictedClient(api_key="dummy")
+        pc_ms.post = lambda _p, payload: (mkt_sell_payloads.append(payload) or {"order": {"status": "accepted"}})  # type: ignore[method-assign]
+        pc_ms.place_prediction_order(
+            client_order_id_fn=lambda: "mf1.deadbeef.9",
+            symbol="WILL_BITCOIN_REACH_52PT5K_IN_DECEMBER_2026_YES.POLYMARKET",
+            side="sell",
+            order_type="market",
+            qty=100.0,
+            equity=100_000.0,
+            est_price=0.50,
+        )
+        self.assertEqual(mkt_sell_payloads[0]["type"], "limit")
+        self.assertEqual(mkt_sell_payloads[0]["limit_price"], "0.47")
 
         # 验证 volume_cap 无 max_qty 时自动折半重试，以及 max_qty=0 时回传明确 reject_reasons
         vcap_qtys: list[str] = []
