@@ -750,10 +750,11 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             equity=94_500.0, cash=76_900.0, positions=pos_jan5,
             open_orders=[{"id": "s_j5", "symbol": m_cuba_jan5_thin.yes.symbol, "side": "sell", "qty": "13000", "filled_qty": "0", "limit_price": "0.8"}],
             markets=[m_cuba_jan5_thin, m_btc475], opportunities=[], crypto_snaps=snaps,
-            regime="DD_FREEZE", window_fills=38, state=st_rescue, now_ts=post_midnight_ts + 950.0,
+            regime="DD_FREEZE", window_fills=38, state=st_rescue, now_ts=post_midnight_ts + 650.0,
             profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
         )
-        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_cuba_jan5_thin.yes.symbol and a.limit_price == "0.79" and a.qty == 650.0 for a in acts_r2))
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_cuba_jan5_thin.yes.symbol and a.limit_price == "0.78" and a.qty == 2250.0 and a.reason == "legacy_vwap_cliff_tranche_unlock" for a in acts_r2))
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_cuba_jan5_thin.yes.symbol and a.limit_price == "0.8" and a.qty == 10750.0 and a.reason == "legacy_zero_fee_passive_recycle" for a in acts_r2))
 
         # 凸性档死合约硬拦截（0.001/0.002 已敲出期权绝不误买） + H 轨突破 BTC 52.5k 催化实仓不受薄买单压扁
         m_dead_cvx = make_market(
