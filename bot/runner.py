@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ from .api import ExternalDataClient, PolymarketClient, PredictedClient
 from .config import (
     COMPETITION_SLUG,
     MIN_FILLS_TARGET,
+    MIN_ORDER_QTY,
     MIN_TAGGED_SHARE_TARGET,
     StrategyProfile,
     WINDOW_END,
@@ -68,6 +70,41 @@ def check_paginated_compliance(all_orders: list[dict[str, Any]], commit8: str) -
                 tagged += 1
     share = (tagged / accepted) if accepted > 0 else 1.0
     return {"orders_accepted": accepted, "tagged_orders": tagged, "tagged_share": share}
+
+
+def compute_async_vol_cap_limits(
+    all_orders: list[dict[str, Any]],
+    now_ts: float,
+    lookback_sec: float = 7200.0,
+) -> dict[tuple[str, str], float]:
+    """从全量订单提取近期异步 volume_cap 拒单最小份数，按 45% 递减封顶杜绝无限重复拒单。"""
+    min_rej: dict[tuple[str, str], float] = {}
+    cutoff = now_ts - lookback_sec
+    for o in all_orders:
+        if o.get("status") != "rejected":
+            continue
+        rsn = str(o.get("reason") or o.get("reject_reason") or "")
+        if "volume_cap" not in rsn:
+            continue
+        ts_raw = str(o.get("updated_at") or o.get("accepted_at") or "")
+        if ts_raw:
+            try:
+                ots = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp()
+                if ots < cutoff:
+                    continue
+            except ValueError:
+                pass
+        sym = str(o.get("symbol") or "")
+        side = str(o.get("side") or "")
+        try:
+            q = float(o.get("qty") or 0.0)
+        except (TypeError, ValueError):
+            q = 0.0
+        if sym and side and q > 0.0:
+            key = (sym, side)
+            if key not in min_rej or q < min_rej[key]:
+                min_rej[key] = q
+    return {k: math.floor(v * 0.45 * 100.0) / 100.0 for k, v in min_rej.items()}
 
 
 def run_cycle(
@@ -191,6 +228,7 @@ def run_cycle(
     for sym_k in list(vol_cap_until.keys()):
         if float(vol_cap_until.get(sym_k, 0.0)) <= now_ts:
             vol_cap_until.pop(sym_k, None)
+    async_vcap_limits = compute_async_vol_cap_limits(all_orders, now_ts)
 
     executed: list[dict[str, Any]] = []
     if dry_run:
@@ -236,16 +274,27 @@ def run_cycle(
                     executed.append({"kind": "CANCEL", "symbol": act.symbol, "order_id": act.order_id, "reason": act.reason})
                 elif act.kind in ("BUY_LIMIT", "SELL_LIMIT"):
                     side = "buy" if act.kind == "BUY_LIMIT" else "sell"
+                    eff_qty = act.qty
+                    eff_exact = act.exact_qty_text
+                    cap_q = async_vcap_limits.get((act.symbol, side))
+                    if cap_q is not None:
+                        if cap_q < MIN_ORDER_QTY:
+                            vol_cap_until[act.symbol] = now_ts + 1800.0
+                            executed.append({"kind": act.kind, "symbol": act.symbol, "status": "skipped", "detail": f"async_volume_cap_exhausted:{cap_q}", "reason": act.reason})
+                            return
+                        if eff_qty > cap_q:
+                            eff_qty = cap_q
+                            eff_exact = None
                     resp = client.place_prediction_order(
                         client_order_id_fn=next_coid,
                         symbol=act.symbol,
                         side=side,
                         order_type="limit",
-                        qty=act.qty,
+                        qty=eff_qty,
                         equity=equity,
                         est_price=act.est_price,
                         limit_price=act.limit_price,
-                        exact_qty_text=act.exact_qty_text,
+                        exact_qty_text=eff_exact,
                         reject_reasons=rej,
                     )
                     if resp:
@@ -260,15 +309,26 @@ def run_cycle(
                         executed.append({"kind": act.kind, "symbol": act.symbol, "status": "skipped", "detail": ";".join(rej)[:160], "reason": act.reason})
                 elif act.kind in ("BUY_MARKET", "SELL_MARKET"):
                     side = "buy" if act.kind == "BUY_MARKET" else "sell"
+                    eff_qty = act.qty
+                    eff_exact = act.exact_qty_text
+                    cap_q = async_vcap_limits.get((act.symbol, side))
+                    if cap_q is not None:
+                        if cap_q < MIN_ORDER_QTY:
+                            vol_cap_until[act.symbol] = now_ts + 1800.0
+                            executed.append({"kind": act.kind, "symbol": act.symbol, "status": "skipped", "detail": f"async_volume_cap_exhausted:{cap_q}", "reason": act.reason})
+                            return
+                        if eff_qty > cap_q:
+                            eff_qty = cap_q
+                            eff_exact = None
                     resp = client.place_prediction_order(
                         client_order_id_fn=next_coid,
                         symbol=act.symbol,
                         side=side,
                         order_type="market",
-                        qty=act.qty,
+                        qty=eff_qty,
                         equity=equity,
                         est_price=act.est_price,
-                        exact_qty_text=act.exact_qty_text,
+                        exact_qty_text=eff_exact,
                         reject_reasons=rej,
                     )
                     if resp:

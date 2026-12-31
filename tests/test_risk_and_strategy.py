@@ -956,6 +956,18 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
         self.assertEqual(check_paginated_compliance(orders, "deadbeef")["tagged_share"], 1.0)
 
+        from bot.runner import compute_async_vol_cap_limits
+        now_vcap = datetime(2026, 12, 31, 6, 0, 0, tzinfo=timezone.utc).timestamp()
+        async_limits = compute_async_vol_cap_limits(
+            [
+                {"status": "rejected", "reason": "volume_cap", "symbol": "SYM_NO", "side": "buy", "qty": "23550.62", "updated_at": "2026-12-31T05:51:01Z"},
+                {"status": "rejected", "reason": "volume_cap", "symbol": "SYM_OLD", "side": "buy", "qty": "1000", "updated_at": "2026-12-31T01:00:00Z"},
+                {"status": "rejected", "reason": "no_quote", "symbol": "SYM_NQ", "side": "sell", "qty": "500", "updated_at": "2026-12-31T05:55:00Z"},
+            ],
+            now_vcap,
+        )
+        self.assertEqual(async_limits, {("SYM_NO", "buy"): 10597.77})
+
         # 验证 5 位小数卖单自动截断至 0.01 步长，杜绝 HTTP 422 拒绝
         sent_payloads: list[dict] = []
         pc = PredictedClient(api_key="dummy")
