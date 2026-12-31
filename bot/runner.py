@@ -138,7 +138,25 @@ def run_cycle(
             ornn_histories[gpu] = hist
 
     lb_summary = ext.get_leaderboard_summary(own_handle=client.handle)
-    regime = determine_regime(now_ts, equity, day_open_equity, lb_summary)
+    regime_equity = equity
+    if profile.recycle_legacy and positions and markets:
+        sb_by_sym: dict[str, tuple[Any, Any]] = {}
+        for m in markets:
+            sb_by_sym[m.yes.symbol] = (m, m.yes)
+            sb_by_sym[m.no.symbol] = (m, m.no)
+        for sym, pos in positions.items():
+            info = sb_by_sym.get(sym)
+            if not info:
+                continue
+            m_pos, sb_pos = info
+            if (
+                m_pos.slug not in profile.anchors
+                and sb_pos.best_bid is not None
+                and pos.mark_price is not None
+                and pos.mark_price < sb_pos.best_bid * 0.85
+            ):
+                regime_equity += max(0.0, pos.qty * sb_pos.best_bid - pos.market_value)
+    regime = determine_regime(now_ts, regime_equity, day_open_equity, lb_summary)
     opps = evaluate_opportunities(markets, crypto_snaps, now_ts, regime, profile=profile, ornn_histories=ornn_histories)
     actions = enforce_risk_caps_and_plan(
         equity=equity,
@@ -162,7 +180,12 @@ def run_cycle(
         return f"mf1.{commit8}.{cur}"
 
     NON_URGENT_REPRICE_REASONS = {"reprice_chase_bid", "upgrade_smart_cross", "mm_reprice_1tick"}
-    max_buys_per_cycle = 3 if (profile.name == "alpha_striker_breakout" or window_fills < MIN_FILLS_TARGET) else 1
+    if profile.name == "alpha_striker_breakout" or window_fills < MIN_FILLS_TARGET:
+        max_buys_per_cycle = 3
+    elif profile.name == "alpha_clean_fortress":
+        max_buys_per_cycle = 2
+    else:
+        max_buys_per_cycle = 1
     max_post_attempts = max_buys_per_cycle + 2
     vol_cap_until: dict[str, float] = state.setdefault("vol_cap_until", {})
     for sym_k in list(vol_cap_until.keys()):

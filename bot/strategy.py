@@ -743,10 +743,7 @@ def enforce_risk_caps_and_plan(
             open_sells_l = open_sell_orders_by_sym.get(sym, [])
             open_sell_qty_l = sum(max(0.0, float(so.get("qty") or 0.0) - float(so.get("filled_qty") or 0.0)) for so in open_sells_l)
             has_vwap_cliff = pos.mark_price is not None and pos.mark_price < sb.best_bid * 0.85
-            if has_vwap_cliff and (sb.best_ask - sb.best_bid) >= (2.0 * tick_l - 1e-9):
-                floor_px_l = max(sb.best_bid + tick_l, min(sb.best_ask - tick_l, max(pos.avg_cost * 0.85, sb.best_bid + tick_l)))
-            else:
-                floor_px_l = min(sb.best_ask, max(pos.avg_cost, sb.best_bid + tick_l))
+            floor_px_l = max(pos.avg_cost * (0.85 if has_vwap_cliff else 1.0), sb.best_bid + tick_l)
             target_passive_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=floor_px_l)
 
             if (
@@ -795,11 +792,12 @@ def enforce_risk_caps_and_plan(
                 reprice_ts_map[f"{sym}:legacy_sell"] = now_ts
                 continue
 
-            # 若严重虚跌旧仓已有卖单滞后于最新卖一前 1 跳（如挂在 0.78 而卖一已降至 0.77），自动撤改至队首零费价
+            # 若严重虚跌旧仓已有卖单低于 85% 成本底价则立即拉回底价，或滞后于最新卖一前 1 跳且过冷却则下调至队首零费价
             if has_vwap_cliff and target_passive_px and open_sells_l:
                 tp_f = float(target_passive_px)
-                has_stale_ask = any(float(so.get("limit_price") or 0.0) > tp_f + 1e-9 for so in open_sells_l)
-                if has_stale_ask and (now_ts - reprice_ts_map.get(f"{sym}:legacy_sell", 0.0)) >= 120.0:
+                below_floor = any(float(so.get("limit_price") or 0.0) < floor_px_l - 1e-9 for so in open_sells_l)
+                above_front = any(float(so.get("limit_price") or 0.0) > tp_f + 1e-9 for so in open_sells_l)
+                if below_floor or (above_front and (now_ts - reprice_ts_map.get(f"{sym}:legacy_sell", 0.0)) >= 120.0):
                     for so in open_sells_l:
                         if so.get("id"):
                             actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="legacy_reprice_front_ask", order_id=str(so["id"])))

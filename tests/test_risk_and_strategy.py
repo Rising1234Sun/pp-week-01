@@ -864,6 +864,68 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertEqual(slugs_j.get("wave2-safe-975"), "YES")
         self.assertEqual(slugs_j.get(m_btc425.slug), "NO")
 
+    def test_v10_9_legacy_floor_pullup_and_fortress_bonds(self) -> None:
+        """硬断言 V10.9：旧仓回收严格守住 85% 成本底价并立即拉回低价挂单 + 堡垒 J 放行 17:00Z/05:00Z 深盘安全债且不误触发 30d 高波止损。"""
+        post_j_ts = datetime(2026, 12, 31, 5, 30, 0, tzinfo=timezone.utc).timestamp()
+
+        # 1. Section 2b：avg_cost=0.80 遭遇薄盘虚跌(mark=0.10)且盘口跌至 0.55/0.56 时，必须立即撤掉 0.55 卖单并拉回 >=0.68
+        m_cuba_j5 = make_market(
+            "us-x-cuba-effective-ceasefire-continues-through-january-5-2027",
+            "US x Cuba ceasefire Jan 5?",
+            0.55, 0.56, 0.44, 0.45, tick="0.01", vol_24h=80_000.0,
+            yes_bids=((0.55, 25.0), (0.50, 100.0)), end_iso="2027-01-06T04:59:00Z",
+        )
+        pos_cuba = {m_cuba_j5.yes.symbol: Position(m_cuba_j5.yes.symbol, 8554.0, "8554", 0.80, 6843.2, 0.10, 855.4, -5987.8)}
+        open_low = [{"id": "low_sell_55", "symbol": m_cuba_j5.yes.symbol, "side": "sell", "qty": "8554", "filled_qty": "0", "limit_price": "0.55"}]
+        # 即使在 120s 冷却期内，低于 85% 成本底价的挂单也必须立即撤改拉回
+        st_pull = {"last_reprice_at": {f"{m_cuba_j5.yes.symbol}:legacy_sell": post_j_ts - 10.0}}
+        acts_pull = enforce_risk_caps_and_plan(
+            equity=93_000.0, cash=80_000.0, positions=pos_cuba, open_orders=open_low,
+            markets=[m_cuba_j5], opportunities=[], crypto_snaps={}, regime="DD_FREEZE", window_fills=59,
+            state=st_pull, now_ts=post_j_ts, profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "low_sell_55" for a in acts_pull))
+        sells_pull = [a for a in acts_pull if a.kind == "SELL_LIMIT" and a.symbol == m_cuba_j5.yes.symbol]
+        self.assertEqual(len(sells_pull), 1)
+        self.assertGreaterEqual(float(sells_pull[0].limit_price or "0"), 0.68)
+
+        # 2. 堡垒轨道 J：放行 OpenAI YES / Google NO / ETH $1800 NO / BTC dip $47.5k NO，且 30d 90.7% 历史高波不误止损
+        m_oai = make_market(
+            "will-openai-have-the-best-ai-model-at-the-end-of-december-2026",
+            "Will OpenAI have the best AI model at the end of December 2026?",
+            0.972, 0.978, 0.022, 0.028, tick="0.001", vol_24h=250_000.0,
+            yes_bids=((0.972, 16000.0),), end_iso="2027-01-01T04:59:00Z",
+        )
+        m_eth = make_market(
+            "will-ethereum-reach-1800-in-december-2026",
+            "Will Ethereum reach $1,800 in December?",
+            0.023, 0.025, 0.975, 0.977, tick="0.001", vol_24h=100_000.0,
+            no_bids=((0.975, 9000.0),), end_iso="2027-01-01T05:00:00Z",
+        )
+        m_btc475_j = make_market(
+            "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24",
+            "Will Bitcoin dip to $47,500 in December?",
+            0.020, 0.022, 0.978, 0.980, tick="0.001", vol_24h=200_000.0,
+            no_bids=((0.978, 20000.0),), end_iso="2027-01-01T05:00:00Z",
+        )
+        snaps_hi_rv = {
+            "BTC": CryptoVolSnapshot(spot=51220.0, realized_vol_30d=0.907, implied_vol_atm=0.574),
+            "ETH": CryptoVolSnapshot(spot=1645.0, realized_vol_30d=0.779, implied_vol_atm=0.631),
+        }
+        opps_j2 = evaluate_opportunities([m_oai, m_eth, m_btc475_j], snaps_hi_rv, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS)
+        by_slug_j2 = {o.slug: o.side for o in opps_j2}
+        self.assertEqual(by_slug_j2.get(m_oai.slug), "YES")
+        self.assertEqual(by_slug_j2.get(m_eth.slug), "NO")
+        self.assertEqual(by_slug_j2.get(m_btc475_j.slug), "NO")
+
+        pos_j_475 = {m_btc475_j.no.symbol: Position(m_btc475_j.no.symbol, 10000.0, "10000", 0.979, 9790.0, 0.978, 9780.0, -10.0)}
+        acts_j_hold = enforce_risk_caps_and_plan(
+            equity=99_650.0, cash=60_000.0, positions=pos_j_475, open_orders=[],
+            markets=[m_btc475_j], opportunities=[], crypto_snaps=snaps_hi_rv, regime="DEPLOY", window_fills=107,
+            state={}, now_ts=post_j_ts, profile=PROFILE_ALPHA_CLEAN_FORTRESS,
+        )
+        self.assertFalse(any(a.kind == "SELL_MARKET" for a in acts_j_hold))
+
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
         orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
