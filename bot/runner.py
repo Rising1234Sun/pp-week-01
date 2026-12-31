@@ -217,9 +217,9 @@ def run_cycle(
         return f"mf1.{commit8}.{cur}"
 
     NON_URGENT_REPRICE_REASONS = {"reprice_chase_bid", "upgrade_smart_cross", "mm_reprice_1tick"}
-    if profile.name == "alpha_striker_breakout" or window_fills < MIN_FILLS_TARGET:
+    if profile.name in ("alpha_striker_breakout", "alpha_striker_corridor") or window_fills < MIN_FILLS_TARGET:
         max_buys_per_cycle = 3
-    elif profile.name in ("alpha_clean_fortress", "alpha_striker_corridor"):
+    elif profile.name == "alpha_clean_fortress":
         max_buys_per_cycle = 2
     else:
         max_buys_per_cycle = 1

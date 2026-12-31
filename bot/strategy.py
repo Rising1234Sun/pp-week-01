@@ -924,6 +924,35 @@ def enforce_risk_caps_and_plan(
         else:
             stop_strikes[sym] = 0
 
+        # 2e-pre. 凸性赢家 VWAP 超额减仓解锁（如 BTC $52k NO 均价 0.252 涨至买一 0.34 但超买盘深度致 mark 虚跌）：
+        # 零费被动减掉超出 5% 滑点安全深度的超额份数，即刻落袋现金盈利并消除 UTC 00:00 切段清算 VWAP 悬崖，保留核心底仓博翻倍
+        if (
+            pos.avg_cost > 0.0
+            and pos.avg_cost < 0.40
+            and pos.mark_price is not None
+            and sb.best_bid >= pos.avg_cost * 1.25
+            and pos.mark_price < sb.best_bid * 0.82
+            and not has_open_sell
+        ):
+            safe_usd_5 = _vwap_depth_cap_usd(sb, 0.05, safety_factor=1.0)
+            if safe_usd_5 is not None and safe_usd_5 > 0.0:
+                safe_sh = max(500.0, safe_usd_5 / max(0.01, sb.best_bid))
+                excess_sh = pos.qty - safe_sh
+                if excess_sh >= max(MIN_ORDER_QTY, sb.min_qty) and (excess_sh * sb.best_ask) >= MIN_ORDER_NOTIONAL_USD:
+                    trim_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=round(sb.best_bid + float(sb.price_increment), 6))
+                    if trim_px:
+                        actions.append(
+                            PlannedAction(
+                                kind="SELL_LIMIT",
+                                symbol=sym,
+                                reason=f"convex_vwap_excess_trim_avg_{pos.avg_cost:.3f}_bid_{sb.best_bid:.3f}",
+                                qty=excess_sh,
+                                limit_price=trim_px,
+                                est_price=float(trim_px),
+                            )
+                        )
+                        continue
+
         # 2e. 提前收敛零费被动止盈轮动（含低价凸性期权翻数倍涨至 0.72+ 时落袋锁利）
         if pos.avg_cost > 0.0 and pos.avg_cost < 0.35 and sb.best_bid >= 0.72 and not has_open_sell:
             sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=sb.best_bid + float(sb.price_increment))
@@ -1030,7 +1059,7 @@ def enforce_risk_caps_and_plan(
             opp_sb = market_by_sym[sym][1] if sym in market_by_sym else None
             opp_in_win = (market_by_sym[sym][0].end_ts <= WINDOW_END.timestamp()) if sym in market_by_sym else False
             opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
-            opp_vcap = None if (opp.risk_tier == "convex" or (profile.bypass_vwap_cap and opp_in_win)) else _vwap_depth_cap_usd(opp_sb, opp_slip)
+            opp_vcap = None if (opp.risk_tier == "convex" or (profile.bypass_vwap_cap and opp_in_win and opp.risk_tier == "catalyst")) else _vwap_depth_cap_usd(opp_sb, opp_slip)
             held_pos = positions.get(sym)
             held_opp_usd = held_pos.cost_basis if held_pos else 0.0
             falling_knife = (
@@ -1042,6 +1071,9 @@ def enforce_risk_caps_and_plan(
             if falling_knife:
                 should_cancel = True
                 cancel_reason = "anchor_falling_knife"
+            elif held_opp_usd >= equity * min(opp.target_frac, profile.max_single_event_frac):
+                should_cancel = True
+                cancel_reason = "target_cap_already_filled"
             elif lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
                 should_cancel = True
                 cancel_reason = "above_fair_cap"
@@ -1164,7 +1196,7 @@ def enforce_risk_caps_and_plan(
         opp_sb = market_by_sym[opp.symbol][1] if opp.symbol in market_by_sym else None
         opp_in_win = (market_by_sym[opp.symbol][0].end_ts <= WINDOW_END.timestamp()) if opp.symbol in market_by_sym else False
         opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
-        opp_vcap = None if (opp.risk_tier == "convex" or (profile.bypass_vwap_cap and opp_in_win)) else _vwap_depth_cap_usd(opp_sb, opp_slip)
+        opp_vcap = None if (opp.risk_tier == "convex" or (profile.bypass_vwap_cap and opp_in_win and opp.risk_tier == "catalyst")) else _vwap_depth_cap_usd(opp_sb, opp_slip)
         if opp_vcap is not None:
             single_event_cap_usd = min(single_event_cap_usd, opp_vcap)
         cluster_cap_usd = equity * profile.max_cluster_frac

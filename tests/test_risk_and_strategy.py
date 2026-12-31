@@ -951,6 +951,43 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         opps_i_52 = evaluate_opportunities([m_btc52k_j3], snaps_hi_rv, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
         self.assertEqual([(o.slug, o.side) for o in opps_i_52], [(m_btc52k_j3.slug, "NO")])
 
+        # 5. V10.13 方案 B：凸性赢家超额 VWAP 零费减仓解锁 + Wave-2 绝不绕过 VWAP 硬盾（防止薄盘 1/1 停火冲破切段估值）
+        m_btc52k_win = make_market(
+            "will-bitcoin-reach-52k-december-28-january-3-2027",
+            "Will Bitcoin reach $52,000 December 28-January 3?",
+            0.65, 0.66, 0.34, 0.35, tick="0.01", vol_24h=55_000.0,
+            no_bids=((0.34, 700.0), (0.33, 3600.0), (0.32, 4700.0), (0.16, 12000.0)),
+            end_iso="2027-01-04T05:00:00Z",
+        )
+        m_iran_j1 = make_market(
+            "israel-x-iran-ceasefire-continues-through-january-1-2027",
+            "Israel x Iran ceasefire continues through January 1, 2027?",
+            0.88, 0.90, 0.10, 0.12, tick="0.01", vol_24h=85_000.0,
+            yes_bids=((0.88, 760.0), (0.87, 400.0), (0.85, 1144.0), (0.50, 20000.0)),
+            end_iso="2027-01-02T04:59:00Z",
+        )
+        pos_i_excess = {
+            m_btc52k_win.no.symbol: Position(m_btc52k_win.no.symbol, 21142.0, "21142", 0.2524, 5336.0, 0.2319, 4902.0, -434.0),
+        }
+        open_i_bad = [
+            {"id": "bad_iran_18k", "symbol": m_iran_j1.yes.symbol, "side": "buy", "qty": "18414", "filled_qty": "0", "limit_price": "0.89"},
+            {"id": "bad_btc52_add", "symbol": m_btc52k_win.no.symbol, "side": "buy", "qty": "2960", "filled_qty": "0", "limit_price": "0.32"},
+        ]
+        opps_i_v13 = evaluate_opportunities([m_btc52k_win, m_iran_j1], snaps_hi_rv, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
+        acts_i_v13 = enforce_risk_caps_and_plan(
+            equity=96_250.0, cash=77_000.0, positions=pos_i_excess, open_orders=open_i_bad,
+            markets=[m_btc52k_win, m_iran_j1], opportunities=opps_i_v13, crypto_snaps=snaps_hi_rv,
+            regime="DEPLOY", window_fills=200, state={}, now_ts=post_j_ts,
+            profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "bad_iran_18k" and a.reason == "vwap_depth_thinned" for a in acts_i_v13))
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "bad_btc52_add" and a.reason in ("target_cap_already_filled", "no_longer_qualified") for a in acts_i_v13))
+        trim_sells = [a for a in acts_i_v13 if a.kind == "SELL_LIMIT" and a.symbol == m_btc52k_win.no.symbol and "convex_vwap_excess_trim" in a.reason]
+        self.assertEqual(len(trim_sells), 1)
+        self.assertEqual(trim_sells[0].limit_price, "0.35")
+        self.assertGreater(trim_sells[0].qty, 10_000.0)
+        self.assertLess(trim_sells[0].qty, 14_000.0)
+
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
         orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]

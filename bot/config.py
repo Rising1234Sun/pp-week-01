@@ -66,6 +66,7 @@ MM_WHITELIST: dict[str, str] = {
     "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": "NO",
     "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506": "YES",
     "will-there-be-no-change-in-fed-interest-rates-after-the-january-2027-meeting-20260729233815505": "NO",
+    "will-china-invade-taiwan-by-december-31-2027": "NO",
     "will-franois-hollande-win-the-2027-french-presidential-election": "NO",
     "will-jean-luc-mlenchon-win-the-2027-french-presidential-election": "NO",
     "will-jon-ossoff-win-the-2028-us-presidential-election": "NO",
@@ -344,21 +345,21 @@ PROFILE_ALPHA_STRIKER_BREAKOUT = StrategyProfile(
     },
 )
 
-# 轨道 I（V10 午夜后净分切段正交走廊号 rowanline-desk）：
-# 严格 2026-12-31 00:04Z 后开仓，正交覆盖 BTC $50k 遇阻/回踩 $47.5k + BTC <$52.5k NO + EU 破坏归因 YES 对冲 + 深盘停火收敛
+# 轨道 I（V10.13 方案 B 隔离冲前三引擎 rowanline-alpha）：
+# 前 5 段 0.00% 回撤，组合「BTC<$52k 凸性核心 + 超额 VWAP 零费减仓解锁 + $53k-$506k 超深盘零费双边做市收割点差」平滑推升最后三段 MPPM
 PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
     name="alpha_striker_corridor",
     max_single_event_frac=0.20,
     max_cluster_frac=0.44,
     max_total_deploy_frac=0.96,
     excluded_themes=frozenset(),
-    mm_budget_frac=0.0,
+    mm_budget_frac=0.56,
     recycle_legacy=False,
     passive_only=False,
-    mm_per_symbol_frac=0.0,
-    mm_cluster_cap_frac=0.0,
+    mm_per_symbol_frac=0.14,
+    mm_cluster_cap_frac=0.24,
     max_vwap_slip_alpha=0.032,
-    max_vwap_slip_bond=0.006,
+    max_vwap_slip_bond=0.008,
     allow_crypto_bond_filler=False,
     start_after_ts=datetime(2026, 12, 31, 0, 4, 0, tzinfo=timezone.utc).timestamp(),
     allow_post_window_catalysts=True,
@@ -367,13 +368,13 @@ PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
     bypass_vwap_cap=True,
     dd_freeze_frac=-0.10,
     anchors={
-        "will-bitcoin-reach-52k-december-28-january-3-2027": AnchorSpec("NO", 0.42, 0.065, 1, "convex"),
+        "will-bitcoin-reach-52k-december-28-january-3-2027": AnchorSpec("NO", 0.42, 0.028, 1, "convex"),
         "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("NO", 0.78, 0.20, 1, "catalyst"),
         "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.16, 1, "catalyst"),
-        "cuban-regime-falls-by-january-31-2027": AnchorSpec("NO", 0.985, 0.16, 2, "catalyst"),
+        "cuban-regime-falls-by-january-31-2027": AnchorSpec("NO", 0.985, 0.12, 2, "catalyst"),
         "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("YES", 0.28, 0.025, 2, "convex"),
         "will-bitcoin-reach-55k-in-december-2026": AnchorSpec("NO", 0.985, 0.16, 2, "catalyst"),
-        "miguel-diaz-canel-out-as-leader-of-cuba-by-january-31-2027": AnchorSpec("NO", 0.92, 0.08, 3, "catalyst"),
+        "miguel-diaz-canel-out-as-leader-of-cuba-by-january-31-2027": AnchorSpec("NO", 0.92, 0.04, 3, "catalyst"),
         "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.993, 0.11, 3, "alpha"),
         "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.993, 0.11, 3, "alpha"),
         "will-ethereum-reach-1800-in-december-2026": AnchorSpec("NO", 0.996, 0.10, 4, "alpha"),
