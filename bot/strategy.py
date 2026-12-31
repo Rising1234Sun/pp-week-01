@@ -397,7 +397,7 @@ def _build_opp_from_side(
         )
 
     if risk_tier == "catalyst":
-        if fair_prob < 0.30 or sb.best_ask > 0.965:
+        if fair_prob < 0.30 or sb.best_ask > 0.970:
             return None
         max_entry = fair_prob - min_edge
         px_str = passive_buy_price(sb.best_bid, sb.best_ask, sb.price_increment, max_price=max_entry)
@@ -937,7 +937,7 @@ def enforce_risk_caps_and_plan(
             elif regime != "DEPLOY" or target_mm_str is None:
                 should_cancel = True
                 cancel_reason = "mm_pause_regime"
-            elif mm_vcap is not None and (held_mm_usd + rem_qty * lp) > max(mm_vcap * 1.15, MIN_ORDER_NOTIONAL_USD):
+            elif mm_vcap is not None and (held_mm_usd + rem_qty * lp) > max(mm_vcap * 1.65, MIN_ORDER_NOTIONAL_USD):
                 should_cancel = True
                 cancel_reason = "vwap_depth_thinned"
             # 仅当盘口向上远离我方挂单时才追涨改价；盘口回踩我方已有 0 费挂单时绝不逃跑，直接等 0 费成交！
@@ -953,7 +953,7 @@ def enforce_risk_caps_and_plan(
             last_rp = reprice_ts_map.get(sym, 0.0)
             opp_sb = market_by_sym[sym][1] if sym in market_by_sym else None
             opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
-            opp_vcap = None if opp.risk_tier == "convex" else _vwap_depth_cap_usd(opp_sb, opp_slip)
+            opp_vcap = None if (opp.risk_tier == "convex" or profile.bypass_vwap_cap) else _vwap_depth_cap_usd(opp_sb, opp_slip)
             held_pos = positions.get(sym)
             held_opp_usd = held_pos.cost_basis if held_pos else 0.0
             falling_knife = (
@@ -968,7 +968,7 @@ def enforce_risk_caps_and_plan(
             elif lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
                 should_cancel = True
                 cancel_reason = "above_fair_cap"
-            elif opp_vcap is not None and (held_opp_usd + rem_qty * lp) > max(opp_vcap * 1.15, MIN_ORDER_NOTIONAL_USD):
+            elif opp_vcap is not None and (held_opp_usd + rem_qty * lp) > max(opp_vcap * 1.65, MIN_ORDER_NOTIONAL_USD):
                 should_cancel = True
                 cancel_reason = "vwap_depth_thinned"
             # 已挂出的 0 费 Maker 买单，当卖一向下回踩至 lp 时会以 0% 费自动成交，绝不撤单逃跑；仅向上追价
@@ -1086,7 +1086,7 @@ def enforce_risk_caps_and_plan(
         single_event_cap_usd = equity * min(opp.target_frac, profile.max_single_event_frac)
         opp_sb = market_by_sym[opp.symbol][1] if opp.symbol in market_by_sym else None
         opp_slip = profile.max_vwap_slip_bond if opp.risk_tier == "bond" else profile.max_vwap_slip_alpha
-        opp_vcap = None if opp.risk_tier == "convex" else _vwap_depth_cap_usd(opp_sb, opp_slip)
+        opp_vcap = None if (opp.risk_tier == "convex" or profile.bypass_vwap_cap) else _vwap_depth_cap_usd(opp_sb, opp_slip)
         if opp_vcap is not None:
             single_event_cap_usd = min(single_event_cap_usd, opp_vcap)
         cluster_cap_usd = equity * profile.max_cluster_frac

@@ -135,7 +135,7 @@ class PredictedClient:
         return http_json(f"{self.base_url}{path}", method="GET", headers=self._headers())
 
     def post(self, path: str, payload: dict[str, Any]) -> Any:
-        return http_json(f"{self.base_url}{path}", method="POST", payload=payload, headers=self._headers(), retries=1)
+        return http_json(f"{self.base_url}{path}", method="POST", payload=payload, headers=self._headers(), retries=2)
 
     def delete(self, path: str) -> Any:
         return http_json(f"{self.base_url}{path}", method="DELETE", headers=self._headers(), retries=1)

@@ -162,9 +162,12 @@ def run_cycle(
         return f"mf1.{commit8}.{cur}"
 
     executed: list[dict[str, Any]] = []
+    buys_sent = 0
     for act in actions:
         if dry_run:
             executed.append({"dry_run": True, "kind": act.kind, "symbol": act.symbol, "qty": round(act.qty, 2), "lp": act.limit_price, "reason": act.reason})
+            continue
+        if act.kind in ("BUY_LIMIT", "BUY_MARKET") and buys_sent >= 3:
             continue
         try:
             if act.kind == "CANCEL" and act.order_id:
@@ -183,9 +186,12 @@ def run_cycle(
                     limit_price=act.limit_price,
                     exact_qty_text=act.exact_qty_text,
                 )
+                if side == "buy":
+                    buys_sent += 1
                 if resp:
                     ord_obj = resp.get("order") or {}
                     executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "lp": act.limit_price, "status": ord_obj.get("status"), "reason": act.reason})
+                time.sleep(2.2)
             elif act.kind in ("BUY_MARKET", "SELL_MARKET"):
                 side = "buy" if act.kind == "BUY_MARKET" else "sell"
                 resp = client.place_prediction_order(
@@ -198,9 +204,12 @@ def run_cycle(
                     est_price=act.est_price,
                     exact_qty_text=act.exact_qty_text,
                 )
+                if side == "buy":
+                    buys_sent += 1
                 if resp:
                     ord_obj = resp.get("order") or {}
                     executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "status": ord_obj.get("status"), "reason": act.reason})
+                time.sleep(2.2)
         except Exception as exc:
             executed.append({"kind": act.kind, "symbol": act.symbol, "error": str(exc)[:200], "reason": act.reason})
 

@@ -113,6 +113,7 @@ class StrategyProfile:
     max_entry_spread: float = MAX_ENTRY_SPREAD
     disable_quant_stop_on_anchors: bool = False
     wave2_min_mid: float = 0.86
+    bypass_vwap_cap: bool = False
 
 
 # 轨道 A（主号 cedarbrook-desk）：零古巴风险 + AI/伊朗主线 + 22% 零费做市激活闲置现金 + Wave-2
@@ -318,14 +319,16 @@ PROFILE_ALPHA_STRIKER_BREAKOUT = StrategyProfile(
     allow_post_window_catalysts=True,
     max_entry_spread=0.048,
     disable_quant_stop_on_anchors=True,
+    bypass_vwap_cap=True,
     anchors={
-        "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.84, 0.16, 1, "catalyst"),
-        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.32, 0.08, 1, "convex"),
-        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("NO", 0.945, 0.18, 2, "catalyst"),
-        "us-x-cuba-effective-ceasefire-continues-through-january-5-2027": AnchorSpec("YES", 0.91, 0.18, 2, "catalyst"),
-        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.975, 0.16, 3, "catalyst"),
-        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.965, 0.14, 4, "catalyst"),
-        "elon-musk-of-tweets-december-25-january-1-2027-220-239": AnchorSpec("NO", 0.993, 0.05, 6, "alpha"),
+        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.56, 0.16, 1, "catalyst"),
+        "will-bitcoin-reach-55k-in-december-2026": AnchorSpec("YES", 0.13, 0.05, 1, "convex"),
+        "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.15, 1, "catalyst"),
+        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("NO", 0.975, 0.16, 2, "catalyst"),
+        "us-x-cuba-effective-ceasefire-continues-through-january-5-2027": AnchorSpec("YES", 0.91, 0.16, 2, "catalyst"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.978, 0.14, 3, "catalyst"),
+        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.972, 0.12, 4, "catalyst"),
+        "elon-musk-of-tweets-december-25-january-1-2027-220-239": AnchorSpec("NO", 0.993, 0.04, 6, "alpha"),
         "elon-musk-of-tweets-december-25-january-1-2027-200-219": AnchorSpec("NO", 0.9995, 0.04, 8, "bond"),
     },
 )
@@ -372,7 +375,7 @@ PROFILE_ALPHA_CLEAN_FORTRESS = StrategyProfile(
     excluded_themes=frozenset(),
     mm_budget_frac=0.0,
     recycle_legacy=False,
-    passive_only=False,
+    passive_only=True,
     mm_per_symbol_frac=0.0,
     mm_cluster_cap_frac=0.0,
     max_vwap_slip_alpha=0.006,

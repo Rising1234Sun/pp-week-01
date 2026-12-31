@@ -718,14 +718,32 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertEqual(by_slug_i[m_btc475.slug].side, "YES")
         self.assertNotIn(m_dead_50.slug, by_slug_i)
 
-        # 凸性档死合约硬拦截（0.001/0.002 已敲出期权绝不误买）
+        # 凸性档死合约硬拦截（0.001/0.002 已敲出期权绝不误买） + H 轨突破 BTC 52.5k 催化实仓不受薄买单压扁
         m_dead_cvx = make_market(
-            "will-bitcoin-reach-52pt5k-in-december-2026",
-            "Will Bitcoin reach $52,500 in December?",
+            "will-bitcoin-reach-55k-in-december-2026",
+            "Will Bitcoin reach $55,000 in December?",
             0.001, 0.002, 0.998, 0.999, tick="0.001", vol_24h=120_000.0,
             yes_bids=((0.001, 500.0),), end_iso="2027-01-01T05:00:00Z",
         )
         self.assertEqual(evaluate_opportunities([m_dead_cvx], snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT), [])
+
+        m_btc525 = make_market(
+            "will-bitcoin-reach-52pt5k-in-december-2026",
+            "Will Bitcoin reach $52,500 in December?",
+            0.391, 0.398, 0.602, 0.609, tick="0.001", vol_24h=150_000.0,
+            yes_bids=((0.391, 400.0),), end_iso="2027-01-01T05:00:00Z",
+        )
+        opps_525 = evaluate_opportunities([m_btc525], snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT)
+        self.assertEqual(len(opps_525), 1)
+        self.assertEqual(opps_525[0].side, "YES")
+        acts_525 = enforce_risk_caps_and_plan(
+            equity=100_000.0, cash=95_000.0, positions={}, open_orders=[],
+            markets=[m_btc525], opportunities=opps_525, crypto_snaps=snaps, regime="DEPLOY", window_fills=20,
+            state={}, now_ts=post_midnight_ts, profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
+        )
+        buys_525 = [a for a in acts_525 if a.kind == "BUY_LIMIT" and a.symbol == m_btc525.yes.symbol]
+        self.assertEqual(len(buys_525), 1)
+        self.assertGreater(buys_525[0].qty * buys_525[0].est_price, 10_000.0)
 
         # 3. 锋线轨道显式锚点禁用 2c 加密量化洗盘止损（BTC 回撤不触发 SELL_MARKET）
         pos_475 = {m_btc475.no.symbol: Position(m_btc475.no.symbol, 5000.0, "5000", 0.85, 4250.0, 0.84, 4200.0, -50.0)}
