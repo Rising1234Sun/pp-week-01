@@ -140,7 +140,21 @@ def parse_crypto_contract(question: str, description: str = "") -> CryptoContrac
     else:
         return None
 
-    is_barrier = bool(BARRIER_RE.search(q_lower)) or ("1 minute candle" in d_lower) or ("at any point" in d_lower)
+    is_single_close_digital = (
+        ("closing at" in d_lower)
+        or ('final "close" price' in d_lower)
+        or ("final close price" in d_lower)
+    )
+    is_barrier = (
+        bool(BARRIER_RE.search(q_lower))
+        or ("at any point" in d_lower)
+        or ("any 1 minute candle" in d_lower)
+        or (
+            not is_single_close_digital
+            and ("1 minute candle" in d_lower)
+            and any(k in d_lower for k in ('"h"', '"l"', "high price", "low price", "reaches", "dips"))
+        )
+    )
     payoff_type = "barrier" if is_barrier else "digital"
     return CryptoContractSpec(asset=asset, strike=raw_num, direction=direction, payoff_type=payoff_type)
 

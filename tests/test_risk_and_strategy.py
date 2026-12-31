@@ -1043,6 +1043,19 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertEqual(async_limits, {("SYM_NO", "buy"): 10597.77})
 
         # 验证 5 位小数卖单自动截断至 0.01 步长，杜绝 HTTP 422 拒绝
+        # 同时验证 V10.17 欧式定点收盘价数字期权（含 "1 minute candle closing at 12:00 ... final Close"）绝不误判为已触及障碍(p=1.0)
+        from bot.pricing import parse_crypto_contract, fair_side_prob_crypto
+        spec_dig = parse_crypto_contract(
+            "Will the price of Bitcoin be above $48,000 on January 1?",
+            'This market will resolve to "Yes" if the Binance 1 minute candle for BTC/USDT closing at 12:00 in the ET timezone (noon) has a final "Close" price higher than $48,000.',
+        )
+        self.assertIsNotNone(spec_dig)
+        assert spec_dig is not None
+        self.assertEqual(spec_dig.payoff_type, "digital")
+        p_dig = fair_side_prob_crypto(spec_dig, "YES", 49139.0, 1.0 / 365.0, 0.65, 0.65)
+        self.assertLess(p_dig, 0.80)
+        self.assertGreater(p_dig, 0.65)
+
         sent_payloads: list[dict] = []
         pc = PredictedClient(api_key="dummy")
         pc.post = lambda _p, payload: (sent_payloads.append(payload) or {"order": {"status": "accepted"}})  # type: ignore[method-assign]
