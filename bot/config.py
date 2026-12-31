@@ -322,14 +322,14 @@ PROFILE_ALPHA_STRIKER_BREAKOUT = StrategyProfile(
     bypass_vwap_cap=True,
     anchors={
         "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.56, 0.16, 1, "catalyst"),
-        "will-bitcoin-reach-55k-in-december-2026": AnchorSpec("YES", 0.13, 0.05, 1, "convex"),
-        "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.15, 1, "catalyst"),
-        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("NO", 0.975, 0.16, 2, "catalyst"),
-        "us-x-cuba-effective-ceasefire-continues-through-january-5-2027": AnchorSpec("YES", 0.91, 0.16, 2, "catalyst"),
-        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.978, 0.14, 3, "catalyst"),
-        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.972, 0.12, 4, "catalyst"),
-        "elon-musk-of-tweets-december-25-january-1-2027-220-239": AnchorSpec("NO", 0.993, 0.04, 6, "alpha"),
-        "elon-musk-of-tweets-december-25-january-1-2027-200-219": AnchorSpec("NO", 0.9995, 0.04, 8, "bond"),
+        "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.15, 2, "catalyst"),
+        "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("NO", 0.975, 0.16, 3, "catalyst"),
+        "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.978, 0.14, 4, "catalyst"),
+        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.972, 0.12, 5, "catalyst"),
+        "us-x-cuba-effective-ceasefire-continues-through-january-5-2027": AnchorSpec("YES", 0.91, 0.16, 6, "catalyst"),
+        "will-bitcoin-reach-55k-in-december-2026": AnchorSpec("YES", 0.13, 0.05, 7, "convex"),
+        "elon-musk-of-tweets-december-25-january-1-2027-220-239": AnchorSpec("NO", 0.993, 0.04, 8, "alpha"),
+        "elon-musk-of-tweets-december-25-january-1-2027-200-219": AnchorSpec("NO", 0.9995, 0.04, 9, "bond"),
     },
 )
 

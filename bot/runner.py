@@ -161,57 +161,108 @@ def run_cycle(
         state["seq"] = cur
         return f"mf1.{commit8}.{cur}"
 
+    NON_URGENT_REPRICE_REASONS = {"reprice_chase_bid", "upgrade_smart_cross", "mm_reprice_1tick"}
+    max_buys_per_cycle = 3 if (profile.name == "alpha_striker_breakout" or window_fills < MIN_FILLS_TARGET) else 1
+
     executed: list[dict[str, Any]] = []
-    buys_sent = 0
-    for act in actions:
-        if dry_run:
+    if dry_run:
+        for act in actions:
             executed.append({"dry_run": True, "kind": act.kind, "symbol": act.symbol, "qty": round(act.qty, 2), "lp": act.limit_price, "reason": act.reason})
-            continue
-        if act.kind in ("BUY_LIMIT", "BUY_MARKET") and buys_sent >= 3:
-            continue
-        try:
-            if act.kind == "CANCEL" and act.order_id:
-                client.cancel_order(act.order_id)
-                executed.append({"kind": "CANCEL", "symbol": act.symbol, "order_id": act.order_id, "reason": act.reason})
-            elif act.kind in ("BUY_LIMIT", "SELL_LIMIT"):
-                side = "buy" if act.kind == "BUY_LIMIT" else "sell"
-                resp = client.place_prediction_order(
-                    client_order_id_fn=next_coid,
-                    symbol=act.symbol,
-                    side=side,
-                    order_type="limit",
-                    qty=act.qty,
-                    equity=equity,
-                    est_price=act.est_price,
-                    limit_price=act.limit_price,
-                    exact_qty_text=act.exact_qty_text,
-                )
-                if side == "buy":
-                    buys_sent += 1
-                if resp:
-                    ord_obj = resp.get("order") or {}
-                    executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "lp": act.limit_price, "status": ord_obj.get("status"), "reason": act.reason})
-                time.sleep(2.2)
-            elif act.kind in ("BUY_MARKET", "SELL_MARKET"):
-                side = "buy" if act.kind == "BUY_MARKET" else "sell"
-                resp = client.place_prediction_order(
-                    client_order_id_fn=next_coid,
-                    symbol=act.symbol,
-                    side=side,
-                    order_type="market",
-                    qty=act.qty,
-                    equity=equity,
-                    est_price=act.est_price,
-                    exact_qty_text=act.exact_qty_text,
-                )
-                if side == "buy":
-                    buys_sent += 1
-                if resp:
-                    ord_obj = resp.get("order") or {}
-                    executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "status": ord_obj.get("status"), "reason": act.reason})
-                time.sleep(2.2)
-        except Exception as exc:
-            executed.append({"kind": act.kind, "symbol": act.symbol, "error": str(exc)[:200], "reason": act.reason})
+    else:
+        urgent_actions = []
+        reprice_cancels_by_sym: dict[str, list[Any]] = {}
+        reprice_syms_order: list[str] = []
+        for act in actions:
+            if act.kind == "CANCEL" and act.reason in NON_URGENT_REPRICE_REASONS:
+                if act.symbol not in reprice_cancels_by_sym:
+                    reprice_syms_order.append(act.symbol)
+                reprice_cancels_by_sym.setdefault(act.symbol, []).append(act)
+            elif act.kind in ("CANCEL", "SELL_LIMIT", "SELL_MARKET"):
+                urgent_actions.append(act)
+
+        fresh_buys = []
+        reprice_buys_by_sym: dict[str, list[Any]] = {}
+        for act in actions:
+            if act.kind in ("BUY_LIMIT", "BUY_MARKET"):
+                if act.symbol in reprice_cancels_by_sym:
+                    reprice_buys_by_sym.setdefault(act.symbol, []).append(act)
+                else:
+                    fresh_buys.append(act)
+
+        buy_attempts = 0
+        rate_limited_abort = False
+
+        def _exec_order_action(act: Any, *, count_buy: bool) -> None:
+            nonlocal buy_attempts, rate_limited_abort
+            if count_buy:
+                buy_attempts += 1
+            rej: list[str] = []
+            try:
+                if act.kind == "CANCEL" and act.order_id:
+                    client.cancel_order(act.order_id)
+                    executed.append({"kind": "CANCEL", "symbol": act.symbol, "order_id": act.order_id, "reason": act.reason})
+                elif act.kind in ("BUY_LIMIT", "SELL_LIMIT"):
+                    side = "buy" if act.kind == "BUY_LIMIT" else "sell"
+                    resp = client.place_prediction_order(
+                        client_order_id_fn=next_coid,
+                        symbol=act.symbol,
+                        side=side,
+                        order_type="limit",
+                        qty=act.qty,
+                        equity=equity,
+                        est_price=act.est_price,
+                        limit_price=act.limit_price,
+                        exact_qty_text=act.exact_qty_text,
+                        reject_reasons=rej,
+                    )
+                    if resp:
+                        ord_obj = resp.get("order") or {}
+                        executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "lp": act.limit_price, "status": ord_obj.get("status"), "reason": act.reason})
+                        time.sleep(1.2)
+                    else:
+                        executed.append({"kind": act.kind, "symbol": act.symbol, "status": "skipped", "detail": ";".join(rej)[:160], "reason": act.reason})
+                elif act.kind in ("BUY_MARKET", "SELL_MARKET"):
+                    side = "buy" if act.kind == "BUY_MARKET" else "sell"
+                    resp = client.place_prediction_order(
+                        client_order_id_fn=next_coid,
+                        symbol=act.symbol,
+                        side=side,
+                        order_type="market",
+                        qty=act.qty,
+                        equity=equity,
+                        est_price=act.est_price,
+                        exact_qty_text=act.exact_qty_text,
+                        reject_reasons=rej,
+                    )
+                    if resp:
+                        ord_obj = resp.get("order") or {}
+                        executed.append({"kind": act.kind, "symbol": act.symbol, "qty": ord_obj.get("qty"), "status": ord_obj.get("status"), "reason": act.reason})
+                        time.sleep(1.2)
+                    else:
+                        executed.append({"kind": act.kind, "symbol": act.symbol, "status": "skipped", "detail": ";".join(rej)[:160], "reason": act.reason})
+            except Exception as exc:
+                err_str = str(exc)
+                executed.append({"kind": act.kind, "symbol": act.symbol, "error": err_str[:200], "reason": act.reason})
+                if "429" in err_str or "rate_limited" in err_str.lower():
+                    rate_limited_abort = True
+
+        for act in urgent_actions:
+            _exec_order_action(act, count_buy=False)
+
+        for act in fresh_buys:
+            if rate_limited_abort or buy_attempts >= max_buys_per_cycle:
+                break
+            _exec_order_action(act, count_buy=True)
+
+        for sym in reprice_syms_order:
+            if rate_limited_abort or buy_attempts >= max_buys_per_cycle:
+                break
+            for c_act in reprice_cancels_by_sym.get(sym, []):
+                _exec_order_action(c_act, count_buy=False)
+            for b_act in reprice_buys_by_sym.get(sym, []):
+                if rate_limited_abort or buy_attempts >= max_buys_per_cycle:
+                    break
+                _exec_order_action(b_act, count_buy=True)
 
     summary = {
         "ts": now_utc.isoformat(),

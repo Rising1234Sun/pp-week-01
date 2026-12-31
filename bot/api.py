@@ -39,6 +39,7 @@ def http_json(
     headers: dict[str, str] | None = None,
     timeout: int = 25,
     retries: int = 2,
+    rate_limit_retries: int | None = None,
 ) -> Any:
     hdrs = {"Accept": "application/json", "User-Agent": BROWSER_UA}
     if headers:
@@ -48,8 +49,10 @@ def http_json(
         data = json.dumps(payload).encode("utf-8")
         hdrs["Content-Type"] = "application/json"
 
-    last_err: Exception | None = None
-    for attempt in range(retries + 1):
+    max_429 = rate_limit_retries if rate_limit_retries is not None else retries
+    attempt_err = 0
+    attempt_429 = 0
+    while True:
         req = Request(url, data=data, method=method, headers=hdrs)
         try:
             with urlopen(req, timeout=timeout) as resp:
@@ -61,25 +64,32 @@ def http_json(
                 parsed = json.loads(body_text)
             except Exception:
                 parsed = {}
-            if exc.code in (429, 502, 503, 504) and attempt < retries:
-                sleep_s = 1.5 * (attempt + 1)
-                if exc.code == 429:
-                    ra = None
-                    if isinstance(parsed, dict):
-                        det = parsed.get("details")
-                        if isinstance(det, dict) and det.get("retry_after_seconds") is not None:
-                            try:
-                                ra = float(det["retry_after_seconds"])
-                            except (TypeError, ValueError):
-                                ra = None
-                    if ra is None:
-                        m_ra = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*second", body_text, re.IGNORECASE)
-                        if m_ra:
-                            ra = float(m_ra.group(1))
-                    if ra is not None:
-                        sleep_s = min(max(1.0, ra + 0.6), 11.5)
+            if exc.code == 429 and attempt_429 < max_429:
+                ra = None
+                if isinstance(parsed, dict):
+                    det = parsed.get("details")
+                    if isinstance(det, dict) and det.get("retry_after_seconds") is not None:
+                        try:
+                            ra = float(det["retry_after_seconds"])
+                        except (TypeError, ValueError):
+                            ra = None
+                if ra is None:
+                    m_ra = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*second", body_text, re.IGNORECASE)
+                    if m_ra:
+                        ra = float(m_ra.group(1))
+                if ra is not None:
+                    if ra > 1.6:
+                        sleep_s = min(max(0.25, ra - 0.92), 10.5)
+                    else:
+                        sleep_s = 0.32
+                else:
+                    sleep_s = 1.0 * (attempt_429 + 1)
+                attempt_429 += 1
                 time.sleep(sleep_s)
-                last_err = exc
+                continue
+            if exc.code in (502, 503, 504) and attempt_err < retries:
+                attempt_err += 1
+                time.sleep(1.2 * attempt_err)
                 continue
             if isinstance(parsed, dict) and parsed.get("code"):
                 raise VenueOrderError(
@@ -89,15 +99,12 @@ def http_json(
                     parsed.get("details") if isinstance(parsed.get("details"), dict) else {},
                 ) from exc
             raise RuntimeError(f"HTTP {exc.code} {method} {url}: {body_text[:300]}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            last_err = exc
-            if attempt < retries:
-                time.sleep(1.2 * (attempt + 1))
+        except (URLError, TimeoutError, OSError):
+            if attempt_err < retries:
+                attempt_err += 1
+                time.sleep(1.2 * attempt_err)
                 continue
             raise
-    if last_err:
-        raise last_err
-    raise RuntimeError(f"Request failed: {url}")
 
 
 def floor_decimal_str(val: float, decimals: int = 2) -> str:
@@ -135,7 +142,15 @@ class PredictedClient:
         return http_json(f"{self.base_url}{path}", method="GET", headers=self._headers())
 
     def post(self, path: str, payload: dict[str, Any]) -> Any:
-        return http_json(f"{self.base_url}{path}", method="POST", payload=payload, headers=self._headers(), retries=2)
+        rl_retries = 5 if path == "/v1/orders" else 2
+        return http_json(
+            f"{self.base_url}{path}",
+            method="POST",
+            payload=payload,
+            headers=self._headers(),
+            retries=2,
+            rate_limit_retries=rl_retries,
+        )
 
     def delete(self, path: str) -> Any:
         return http_json(f"{self.base_url}{path}", method="DELETE", headers=self._headers(), retries=1)
@@ -240,8 +255,9 @@ class PredictedClient:
         est_price: float,
         limit_price: str | None = None,
         exact_qty_text: str | None = None,
+        reject_reasons: list[str] | None = None,
     ) -> dict[str, Any] | None:
-        """安全下单包装：硬锁单笔 <=18% 权益，自动处理 size_cap 折半与 volume_cap 限额降量。"""
+        """安全下单包装：硬锁单笔 <=18% 权益，自动处理 size_cap 折半与 volume_cap 限额降量并回传拒绝详情。"""
         max_order_usd = equity * MAX_SINGLE_ORDER_FRAC
         eff_price = max(0.001, float(limit_price) if limit_price else est_price)
         cur_qty = qty
@@ -251,9 +267,13 @@ class PredictedClient:
         for attempt in range(4):
             # 平台预测合约 qty_increment 统一为 0.01，卖单若直传 5 位小数持仓（如 8126.82313）会触发 422 拒绝，统一向下取整至 2 位小数
             if cur_qty < MIN_ORDER_QTY and side == "buy":
+                if reject_reasons is not None:
+                    reject_reasons.append(f"below_min_qty:{cur_qty:.2f}")
                 return None
             qty_str = floor_decimal_str(cur_qty, 2)
             if float(qty_str) <= 0.0:
+                if reject_reasons is not None:
+                    reject_reasons.append(f"below_min_qty:{cur_qty:.2f}")
                 return None
 
             coid = client_order_id_fn()
@@ -274,25 +294,39 @@ class PredictedClient:
             try:
                 return self.post("/v1/orders", req)
             except VenueOrderError as exc:
-                reason = str(exc.details.get("reason") or "")
+                reason = str(exc.details.get("reason") or exc.code or "")
                 if reason == "size_cap":
                     cur_qty *= 0.5
                     exact_qty_text = None
                     continue
                 if reason == "volume_cap":
                     max_q_raw = exc.details.get("max_qty")
+                    if max_q_raw is None:
+                        max_q_raw = exc.details.get("allowed_qty")
+                    if max_q_raw is None:
+                        max_q_raw = exc.details.get("remaining_qty")
                     if max_q_raw is not None:
                         try:
                             allowed = float(max_q_raw) * 0.95
                             if allowed >= MIN_ORDER_QTY:
                                 cur_qty = allowed if allowed < cur_qty else cur_qty * 0.5
+                                exact_qty_text = None
                                 continue
+                            if reject_reasons is not None:
+                                reject_reasons.append(f"volume_cap_full:max_qty={max_q_raw}")
+                            return None
                         except ValueError:
                             pass
-                    return None
+                    cur_qty *= 0.5
+                    exact_qty_text = None
+                    continue
                 if reason in ("market_disputed", "insufficient_buying_power", "open_order_limit", "min_qty", "below_min_qty"):
+                    if reject_reasons is not None:
+                        reject_reasons.append(f"{reason}:{exc.details}")
                     return None
                 raise
+        if reject_reasons is not None:
+            reject_reasons.append("retries_exhausted")
         return None
 
 

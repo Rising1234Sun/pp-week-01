@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from bot.api import BinaryMarket, CryptoVolSnapshot, Position, PredictedClient, SideBook, max_safe_usd_for_vwap_slip
+from bot.api import BinaryMarket, CryptoVolSnapshot, Position, PredictedClient, SideBook, VenueOrderError, max_safe_usd_for_vwap_slip
 from bot.config import (
     MAX_SINGLE_ORDER_FRAC,
     PROFILE_ALPHA_CLEAN_FORTRESS,
@@ -733,7 +733,18 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             0.391, 0.398, 0.602, 0.609, tick="0.001", vol_24h=150_000.0,
             yes_bids=((0.391, 400.0),), end_iso="2027-01-01T05:00:00Z",
         )
-        opps_525 = evaluate_opportunities([m_btc525], snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT)
+        m_btc55_live = make_market(
+            "will-bitcoin-reach-55k-in-december-2026",
+            "Will Bitcoin reach $55,000 in December?",
+            0.058, 0.062, 0.938, 0.942, tick="0.001", vol_24h=120_000.0,
+            yes_bids=((0.058, 500.0),), end_iso="2027-01-01T05:00:00Z",
+        )
+        opps_prio = evaluate_opportunities([m_btc55_live, m_eu, m_btc525], snaps, post_midnight_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT)
+        self.assertEqual(
+            [o.slug for o in opps_prio],
+            [m_btc525.slug, m_eu.slug, m_btc55_live.slug],
+        )
+        opps_525 = [o for o in opps_prio if o.slug == m_btc525.slug]
         self.assertEqual(len(opps_525), 1)
         self.assertEqual(opps_525[0].side, "YES")
         acts_525 = enforce_risk_caps_and_plan(
@@ -801,6 +812,54 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             exact_qty_text="8126.82313",
         )
         self.assertEqual(sent_payloads[0]["qty"], "8126.82")
+
+        # 验证 volume_cap 无 max_qty 时自动折半重试，以及 max_qty=0 时回传明确 reject_reasons
+        vcap_qtys: list[str] = []
+        pc_v1 = PredictedClient(api_key="dummy")
+
+        def _fake_post_halve(_p: str, payload: dict) -> dict:
+            vcap_qtys.append(payload["qty"])
+            if len(vcap_qtys) == 1:
+                raise VenueOrderError(422, "order_rejected", "vol cap", {"reason": "volume_cap"})
+            return {"order": {"status": "accepted", "qty": payload["qty"]}}
+
+        pc_v1.post = _fake_post_halve  # type: ignore[method-assign]
+        rej_v1: list[str] = []
+        res_v1 = pc_v1.place_prediction_order(
+            client_order_id_fn=lambda: "mf1.deadbeef.2",
+            symbol="WILL_BITCOIN_REACH_52PT5K_IN_DECEMBER_2026_YES.POLYMARKET",
+            side="buy",
+            order_type="limit",
+            qty=2000.0,
+            equity=100_000.0,
+            est_price=0.40,
+            limit_price="0.4",
+            reject_reasons=rej_v1,
+        )
+        self.assertIsNotNone(res_v1)
+        self.assertEqual(vcap_qtys, ["2000.00", "1000.00"])
+        self.assertEqual(rej_v1, [])
+
+        pc_v2 = PredictedClient(api_key="dummy")
+
+        def _fake_post_full(_p: str, _payload: dict) -> dict:
+            raise VenueOrderError(422, "order_rejected", "vol cap full", {"reason": "volume_cap", "max_qty": "0"})
+
+        pc_v2.post = _fake_post_full  # type: ignore[method-assign]
+        rej_v2: list[str] = []
+        res_v2 = pc_v2.place_prediction_order(
+            client_order_id_fn=lambda: "mf1.deadbeef.3",
+            symbol="WILL_BITCOIN_REACH_52PT5K_IN_DECEMBER_2026_YES.POLYMARKET",
+            side="buy",
+            order_type="limit",
+            qty=2000.0,
+            equity=100_000.0,
+            est_price=0.40,
+            limit_price="0.4",
+            reject_reasons=rej_v2,
+        )
+        self.assertIsNone(res_v2)
+        self.assertTrue(any("volume_cap_full" in r for r in rej_v2))
 
         repo_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
