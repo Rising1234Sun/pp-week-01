@@ -737,22 +737,29 @@ def enforce_risk_caps_and_plan(
                     )
                 continue
 
-            # 跨窗/薄盘遗留仓若遭遇严重清算 VWAP 虚跌（如 real bid=0.79 但 mark=0.56），先被动挂卖一零费出货；
-            # 若 10 分钟未出清且买一仍贴近成本（>=96%），按买一/买二两档深度分批吃单并立即为剩余全量补挂卖一零费出清
+            # 跨窗/薄盘遗留仓若遭遇严重清算 VWAP 虚跌（如 real bid=0.72 但 mark=0.228），先在卖一前 1 跳零费抢跑出货；
+            # 若 6 分钟未出清且买一 >= 成本 85%，按前 4 档买盘深度分批吃单并立即为剩余全量补挂卖一前 1 跳零费出清
             tick_l = float(sb.price_increment)
             open_sells_l = open_sell_orders_by_sym.get(sym, [])
             open_sell_qty_l = sum(max(0.0, float(so.get("qty") or 0.0) - float(so.get("filled_qty") or 0.0)) for so in open_sells_l)
+            has_vwap_cliff = pos.mark_price is not None and pos.mark_price < sb.best_bid * 0.85
+            if has_vwap_cliff and (sb.best_ask - sb.best_bid) >= (2.0 * tick_l - 1e-9):
+                floor_px_l = max(sb.best_bid + tick_l, min(sb.best_ask - tick_l, max(pos.avg_cost * 0.85, sb.best_bid + tick_l)))
+            else:
+                floor_px_l = min(sb.best_ask, max(pos.avg_cost, sb.best_bid + tick_l))
+            target_passive_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=floor_px_l)
+
             if (
                 not is_excluded
-                and (now_ts - start_ts) >= 600.0
+                and (now_ts - start_ts) >= 360.0
                 and pos.mark_price is not None
-                and sb.best_bid >= pos.avg_cost * 0.96
-                and pos.mark_price < sb.best_bid * 0.85
+                and sb.best_bid >= pos.avg_cost * 0.85
+                and pos.mark_price < sb.best_bid * 0.82
             ):
                 for so in open_sells_l:
                     if so.get("id"):
                         actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="legacy_vwap_cliff_tranche_cancel", order_id=str(so["id"])))
-                min_acc_bid = max(pos.avg_cost * 0.96, sb.best_bid - tick_l - 1e-9)
+                min_acc_bid = max(pos.avg_cost * 0.85, sb.best_bid - 3.0 * tick_l - 1e-9)
                 elig_bids = [(p, q) for p, q in (sb.bids or ()) if p >= min_acc_bid and q > 0.0]
                 if elig_bids:
                     tranche_px_val = min(p for p, _ in elig_bids)
@@ -773,22 +780,42 @@ def enforce_risk_caps_and_plan(
                     )
                 )
                 rem_after = pos.qty - tranche_qty
-                if rem_after >= max(MIN_ORDER_QTY, sb.min_qty):
-                    floor_rem = min(sb.best_ask, max(pos.avg_cost, sb.best_bid + tick_l))
-                    sell_px_rem = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=floor_rem)
-                    if sell_px_rem:
-                        actions.append(
-                            PlannedAction(
-                                kind="SELL_LIMIT",
-                                symbol=sym,
-                                reason="legacy_zero_fee_passive_recycle",
-                                qty=rem_after,
-                                limit_price=sell_px_rem,
-                                est_price=float(sell_px_rem),
-                            )
+                if rem_after >= max(MIN_ORDER_QTY, sb.min_qty) and target_passive_px:
+                    actions.append(
+                        PlannedAction(
+                            kind="SELL_LIMIT",
+                            symbol=sym,
+                            reason="legacy_zero_fee_passive_recycle",
+                            qty=rem_after,
+                            limit_price=target_passive_px,
+                            est_price=float(target_passive_px),
                         )
+                    )
                 legacy_exit_started[sym] = now_ts
+                reprice_ts_map[f"{sym}:legacy_sell"] = now_ts
                 continue
+
+            # 若严重虚跌旧仓已有卖单滞后于最新卖一前 1 跳（如挂在 0.78 而卖一已降至 0.77），自动撤改至队首零费价
+            if has_vwap_cliff and target_passive_px and open_sells_l:
+                tp_f = float(target_passive_px)
+                has_stale_ask = any(float(so.get("limit_price") or 0.0) > tp_f + 1e-9 for so in open_sells_l)
+                if has_stale_ask and (now_ts - reprice_ts_map.get(f"{sym}:legacy_sell", 0.0)) >= 120.0:
+                    for so in open_sells_l:
+                        if so.get("id"):
+                            actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="legacy_reprice_front_ask", order_id=str(so["id"])))
+                    actions.append(
+                        PlannedAction(
+                            kind="SELL_LIMIT",
+                            symbol=sym,
+                            reason="legacy_zero_fee_passive_recycle",
+                            qty=pos.qty,
+                            limit_price=target_passive_px,
+                            est_price=tp_f,
+                            exact_qty_text=pos.qty_text,
+                        )
+                    )
+                    reprice_ts_map[f"{sym}:legacy_sell"] = now_ts
+                    continue
 
             uncovered_l = pos.qty - open_sell_qty_l
             if not has_open_sell and pos.avg_cost >= 0.990 and sb.best_bid >= pos.avg_cost:
@@ -804,22 +831,19 @@ def enforce_risk_caps_and_plan(
                         exact_qty_text=pos.qty_text,
                     )
                 )
-            elif uncovered_l >= max(MIN_ORDER_QTY, sb.min_qty) and len(open_sells_l) < 3:
-                # 挂在卖一价（且严格 > 买一，0% 手续费无损换现；分批拆单未成时自动为剩余仓位补挂，杜绝闲置）
-                floor_px = min(sb.best_ask, max(pos.avg_cost, sb.best_bid + tick_l))
-                sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=floor_px)
-                if sell_px:
-                    actions.append(
-                        PlannedAction(
-                            kind="SELL_LIMIT",
-                            symbol=sym,
-                            reason="legacy_zero_fee_passive_recycle",
-                            qty=uncovered_l,
-                            limit_price=sell_px,
-                            est_price=float(sell_px),
-                            exact_qty_text=(pos.qty_text if not has_open_sell else None),
-                        )
+            elif uncovered_l >= max(MIN_ORDER_QTY, sb.min_qty) and len(open_sells_l) < 3 and target_passive_px:
+                # 挂在卖一/卖一前 1 跳（严格 > 买一，0% 手续费无损换现；分批拆单未成时自动为剩余仓位补挂，杜绝闲置）
+                actions.append(
+                    PlannedAction(
+                        kind="SELL_LIMIT",
+                        symbol=sym,
+                        reason="legacy_zero_fee_passive_recycle",
+                        qty=uncovered_l,
+                        limit_price=target_passive_px,
+                        est_price=float(target_passive_px),
+                        exact_qty_text=(pos.qty_text if not has_open_sell else None),
                     )
+                )
             continue
 
         # 2c-bis. Ornn 官方算力指数实时量化止损（仅保护高胜率主仓 avg>=0.45；防单周期噪声，需 >=5¢ 负偏且双确认，>=25¢ 崩盘立即止损）

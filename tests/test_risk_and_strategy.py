@@ -750,11 +750,44 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             equity=94_500.0, cash=76_900.0, positions=pos_jan5,
             open_orders=[{"id": "s_j5", "symbol": m_cuba_jan5_thin.yes.symbol, "side": "sell", "qty": "13000", "filled_qty": "0", "limit_price": "0.8"}],
             markets=[m_cuba_jan5_thin, m_btc475], opportunities=[], crypto_snaps=snaps,
-            regime="DD_FREEZE", window_fills=38, state=st_rescue, now_ts=post_midnight_ts + 650.0,
+            regime="DD_FREEZE", window_fills=38, state=st_rescue, now_ts=post_midnight_ts + 400.0,
             profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
         )
         self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_cuba_jan5_thin.yes.symbol and a.limit_price == "0.78" and a.qty == 2250.0 and a.reason == "legacy_vwap_cliff_tranche_unlock" for a in acts_r2))
         self.assertTrue(any(a.kind == "SELL_LIMIT" and a.symbol == m_cuba_jan5_thin.yes.symbol and a.limit_price == "0.8" and a.qty == 10750.0 and a.reason == "legacy_zero_fee_passive_recycle" for a in acts_r2))
+
+        # 2c. V10.8 宽点差下挫场景（0.72/0.77, mark=0.228）：压至卖一前 1 跳 0.76 抢跑并允许 85% 成本线（0.72）扫盘出清
+        m_cuba_jan5_drop = make_market(
+            "us-x-cuba-effective-ceasefire-continues-through-january-5-2027",
+            "US x Cuba effective ceasefire continues through January 5, 2027?",
+            0.72, 0.77, 0.23, 0.28, tick="0.01", vol_24h=95_000.0,
+            yes_bids=((0.72, 1200.0), (0.71, 400.0)),
+            end_iso="2027-01-06T04:59:00Z",
+        )
+        pos_jan5_drop = {
+            m_cuba_jan5_drop.yes.symbol: Position(
+                m_cuba_jan5_drop.yes.symbol, 10000.0, "10000", 0.8007, 8007.0, 0.228, 2280.0, -5727.0
+            ),
+        }
+        st_drop: dict = {}
+        acts_d1 = enforce_risk_caps_and_plan(
+            equity=93_200.0, cash=79_200.0, positions=pos_jan5_drop,
+            open_orders=[{"id": "s_old", "symbol": m_cuba_jan5_drop.yes.symbol, "side": "sell", "qty": "10000", "filled_qty": "0", "limit_price": "0.78"}],
+            markets=[m_cuba_jan5_drop], opportunities=[], crypto_snaps=snaps,
+            regime="DD_FREEZE", window_fills=50, state=st_drop, now_ts=post_midnight_ts,
+            profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.reason == "legacy_reprice_front_ask" for a in acts_d1))
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.limit_price == "0.76" and a.qty == 10000.0 for a in acts_d1))
+        acts_d2 = enforce_risk_caps_and_plan(
+            equity=93_200.0, cash=79_200.0, positions=pos_jan5_drop,
+            open_orders=[{"id": "s_new", "symbol": m_cuba_jan5_drop.yes.symbol, "side": "sell", "qty": "10000", "filled_qty": "0", "limit_price": "0.76"}],
+            markets=[m_cuba_jan5_drop], opportunities=[], crypto_snaps=snaps,
+            regime="DD_FREEZE", window_fills=50, state=st_drop, now_ts=post_midnight_ts + 400.0,
+            profile=PROFILE_ALPHA_STRIKER_BREAKOUT,
+        )
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.limit_price == "0.71" and a.qty == 1600.0 and a.reason == "legacy_vwap_cliff_tranche_unlock" for a in acts_d2))
+        self.assertTrue(any(a.kind == "SELL_LIMIT" and a.limit_price == "0.76" and a.qty == 8400.0 and a.reason == "legacy_zero_fee_passive_recycle" for a in acts_d2))
 
         # 凸性档死合约硬拦截（0.001/0.002 已敲出期权绝不误买） + H 轨突破 BTC 52.5k 催化实仓不受薄买单压扁
         m_dead_cvx = make_market(
@@ -827,6 +860,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         slugs_j = {o.slug: o.side for o in opps_j}
         self.assertNotIn("wave2-risky-88", slugs_j)
         self.assertNotIn("will-bitcoin-reach-55000-by-december-31-2026-from-december-9", PROFILE_ALPHA_CLEAN_FORTRESS.anchors)
+        self.assertNotIn("us-x-cuba-effective-ceasefire-continues-through-december-31-2026", PROFILE_ALPHA_CLEAN_FORTRESS.anchors)
         self.assertEqual(slugs_j.get("wave2-safe-975"), "YES")
         self.assertEqual(slugs_j.get(m_btc425.slug), "NO")
 

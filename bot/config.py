@@ -322,11 +322,11 @@ PROFILE_ALPHA_STRIKER_BREAKOUT = StrategyProfile(
     bypass_vwap_cap=True,
     anchors={
         "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.15, 1, "catalyst"),
-        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.635, 0.12, 2, "catalyst"),
+        "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("YES", 0.635, 0.15, 2, "catalyst"),
         "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("NO", 0.980, 0.16, 3, "catalyst"),
-        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.972, 0.12, 4, "catalyst"),
         "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.994, 0.14, 5, "catalyst"),
         "cuba-leader-miguel-diaz-canel-in-us-custody-by-december-31": AnchorSpec("NO", 0.996, 0.10, 6, "catalyst"),
+        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.88, 0.02, 7, "catalyst"),
         "will-bitcoin-dip-to-45k-in-december-2026-from-december-23": AnchorSpec("NO", 0.998, 0.10, 7, "alpha"),
         "will-bitcoin-reach-55k-in-december-2026": AnchorSpec("YES", 0.155, 0.05, 8, "convex"),
         "will-the-iranian-regime-fall-by-the-end-of-2026": AnchorSpec("NO", 0.9996, 0.05, 9, "bond"),
@@ -387,7 +387,6 @@ PROFILE_ALPHA_CLEAN_FORTRESS = StrategyProfile(
     disable_quant_stop_on_anchors=False,
     wave2_min_mid=0.965,
     anchors={
-        "us-x-cuba-effective-ceasefire-continues-through-december-31-2026": AnchorSpec("YES", 0.965, 0.08, 1, "alpha"),
         "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.993, 0.14, 2, "alpha"),
         "miguel-daz-canel-out-as-leader-of-cuba-by-december-31-113-682": AnchorSpec("NO", 0.995, 0.10, 3, "alpha"),
         "will-bitcoin-dip-to-45k-in-december-2026-from-december-23": AnchorSpec("NO", 0.998, 0.14, 3, "alpha"),
