@@ -1202,7 +1202,17 @@ def enforce_risk_caps_and_plan(
                 and (vcap_cross is None or vcap_cross >= equity * 0.05)
                 and (now_ts - reprice_ts_map.get(opp.symbol, 0.0)) >= REPRICE_COOLDOWN_SEC
             )
-            if allow_bond_cross or allow_alpha_cross:
+            allow_convex_cross = (
+                not profile.passive_only
+                and opp.risk_tier == "convex"
+                and waited >= ALPHA_CROSS_WAIT_SEC
+                and (opp.best_ask - opp.best_bid) <= 0.025 + 1e-9
+                and q_ask_f <= min(0.35, opp.fair_prob * 0.80) + 1e-9
+                and net_cross_edge >= 0.08
+                and q_ask_f > cur_max_lp + 1e-9
+                and (now_ts - reprice_ts_map.get(opp.symbol, 0.0)) >= REPRICE_COOLDOWN_SEC
+            )
+            if allow_bond_cross or allow_alpha_cross or allow_convex_cross:
                 rem_total = sum(max(0.0, float(o.get("qty") or 0) - float(o.get("filled_qty") or 0)) for o in existing_open)
                 for o in existing_open:
                     if o.get("id"):
@@ -1214,7 +1224,7 @@ def enforce_risk_caps_and_plan(
                         PlannedAction(
                             kind="BUY_LIMIT",
                             symbol=opp.symbol,
-                            reason="alpha_timeout_smart_cross" if allow_alpha_cross else "ultra_safe_low_fee_cross",
+                            reason="alpha_timeout_smart_cross" if (allow_alpha_cross or allow_convex_cross) else "ultra_safe_low_fee_cross",
                             qty=fill_qty,
                             limit_price=q_ask,
                             est_price=q_ask_f,

@@ -936,6 +936,21 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             "DD_FREEZE",
         )
 
+        # 4. V10.11 跨窗 BTC $52k (Dec 28 - Jan 3) 正交分轨：堡垒 J 严禁碰跨窗，H 轨做多 YES 冲提前触碰结算，I 轨做空 NO 吃时间衰减/回落
+        m_btc52k_j3 = make_market(
+            "will-bitcoin-reach-52k-december-28-january-3-2027",
+            "Will Bitcoin reach $52,000 December 28-January 3?",
+            0.78, 0.79, 0.21, 0.22, tick="0.01", vol_24h=62_000.0,
+            yes_bids=((0.77, 800.0), (0.76, 8900.0)),
+            no_bids=((0.21, 700.0), (0.20, 8300.0)),
+            end_iso="2027-01-04T05:00:00Z",
+        )
+        self.assertEqual(evaluate_opportunities([m_btc52k_j3], snaps_hi_rv, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS), [])
+        opps_h_52 = evaluate_opportunities([m_btc52k_j3], snaps_hi_rv, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_BREAKOUT)
+        self.assertEqual([(o.slug, o.side) for o in opps_h_52], [(m_btc52k_j3.slug, "YES")])
+        opps_i_52 = evaluate_opportunities([m_btc52k_j3], snaps_hi_rv, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
+        self.assertEqual([(o.slug, o.side) for o in opps_i_52], [(m_btc52k_j3.slug, "NO")])
+
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
         orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
