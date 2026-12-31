@@ -980,13 +980,50 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             regime="DEPLOY", window_fills=200, state={}, now_ts=post_j_ts,
             profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
         )
-        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "bad_iran_18k" and a.reason == "vwap_depth_thinned" for a in acts_i_v13))
+        self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "bad_iran_18k" and a.reason in ("vwap_depth_thinned", "no_longer_qualified") for a in acts_i_v13))
+        self.assertFalse(any(a.kind == "BUY_LIMIT" and a.symbol == m_iran_j1.yes.symbol for a in acts_i_v13))
         self.assertTrue(any(a.kind == "CANCEL" and a.order_id == "bad_btc52_add" and a.reason in ("target_cap_already_filled", "no_longer_qualified") for a in acts_i_v13))
         trim_sells = [a for a in acts_i_v13 if a.kind == "SELL_LIMIT" and a.symbol == m_btc52k_win.no.symbol and "convex_vwap_excess_trim" in a.reason]
         self.assertEqual(len(trim_sells), 1)
         self.assertEqual(trim_sells[0].limit_price, "0.35")
         self.assertGreater(trim_sells[0].qty, 10_000.0)
         self.assertLess(trim_sells[0].qty, 14_000.0)
+
+        # 6. V10.15 方案 B：7-tick 0.001 深盘零费做市（买一+1 tick 队首 0.914，卖一-1 tick 队首 0.919）+ 赛前自动避让
+        m_manu = make_market(
+            "will-manchester-united-be-relegated-from-premier-league-2026-27",
+            "Will Manchester United be relegated from the Premier League?",
+            0.080, 0.087, 0.913, 0.920, tick="0.001", vol_24h=55_000.0,
+            no_bids=((0.913, 40000.0), (0.910, 80000.0)),
+            end_iso="2027-07-01T03:59:00Z",
+        )
+        acts_manu_buy = enforce_risk_caps_and_plan(
+            equity=98_000.0, cash=78_000.0, positions={}, open_orders=[],
+            markets=[m_manu], opportunities=[], crypto_snaps={},
+            regime="DEPLOY", window_fills=200, state={}, now_ts=post_j_ts,
+            profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
+        )
+        manu_buys = [a for a in acts_manu_buy if a.symbol == m_manu.no.symbol and a.reason == "mm_zero_fee_passive_bid"]
+        self.assertEqual(len(manu_buys), 1)
+        self.assertEqual(manu_buys[0].limit_price, "0.914")
+        acts_manu_sell = enforce_risk_caps_and_plan(
+            equity=98_000.0, cash=65_000.0,
+            positions={m_manu.no.symbol: Position(m_manu.no.symbol, 5000.0, "5000", 0.914, 4570.0, 0.913, 4565.0, -5.0)},
+            open_orders=[], markets=[m_manu], opportunities=[], crypto_snaps={},
+            regime="DEPLOY", window_fills=200, state={}, now_ts=post_j_ts,
+            profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
+        )
+        manu_sells = [a for a in acts_manu_sell if a.kind == "SELL_LIMIT" and a.symbol == m_manu.no.symbol]
+        self.assertEqual(len(manu_sells), 1)
+        self.assertEqual(manu_sells[0].limit_price, "0.919")
+        pre_match_ts = datetime(2027, 1, 2, 10, 45, 0, tzinfo=timezone.utc).timestamp()
+        acts_manu_blocked = enforce_risk_caps_and_plan(
+            equity=98_000.0, cash=78_000.0, positions={}, open_orders=[],
+            markets=[m_manu], opportunities=[], crypto_snaps={},
+            regime="DEPLOY", window_fills=200, state={}, now_ts=pre_match_ts,
+            profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
+        )
+        self.assertFalse(any(a.symbol == m_manu.no.symbol and a.kind == "BUY_LIMIT" for a in acts_manu_blocked))
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""

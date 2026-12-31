@@ -67,6 +67,11 @@ MM_WHITELIST: dict[str, str] = {
     "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506": "YES",
     "will-there-be-no-change-in-fed-interest-rates-after-the-january-2027-meeting-20260729233815505": "NO",
     "will-china-invade-taiwan-by-december-31-2027": "NO",
+    "will-china-invade-taiwan-by-june-30-2027": "NO",
+    "will-manchester-united-be-relegated-from-premier-league-2026-27": "NO",
+    "will-trump-veto-the-chip-export-bill": "NO",
+    "will-john-mcentee-win-the-2028-us-presidential-election": "NO",
+    "will-kamala-harris-win-the-2028-us-presidential-election": "NO",
     "will-franois-hollande-win-the-2027-french-presidential-election": "NO",
     "will-jean-luc-mlenchon-win-the-2027-french-presidential-election": "NO",
     "will-jon-ossoff-win-the-2028-us-presidential-election": "NO",
@@ -322,6 +327,7 @@ PROFILE_ALPHA_STRIKER_BREAKOUT = StrategyProfile(
     allow_post_window_catalysts=True,
     max_entry_spread=0.048,
     disable_quant_stop_on_anchors=True,
+    wave2_min_mid=0.965,
     bypass_vwap_cap=True,
     dd_freeze_frac=-0.10,
     anchors={
@@ -365,6 +371,7 @@ PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
     allow_post_window_catalysts=True,
     max_entry_spread=0.048,
     disable_quant_stop_on_anchors=True,
+    wave2_min_mid=0.965,
     bypass_vwap_cap=True,
     dd_freeze_frac=-0.10,
     anchors={

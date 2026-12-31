@@ -478,15 +478,13 @@ def _build_opp_from_side(
 
 
 def _mm_target_bid_price(sb: SideBook) -> str | None:
-    """计算零费做市买单价：1-tick 挂买一；多 tick 盘口紧贴卖一下方或买一+1 tick，严格 < best_ask 保 0% 手续费。"""
+    """计算零费做市买单价：>=3 tick 盘口挂买一+1 tick 抢占队首并留足 >=2 tick 利润空间；1-2 tick 挂买一保完整点差，严格 < best_ask。"""
     if sb.best_bid is None or sb.best_ask is None:
         return None
     tick_f = float(sb.price_increment)
     spread = sb.best_ask - sb.best_bid
-    if spread >= (5.0 * tick_f - 1e-9):
-        cap = sb.best_bid + tick_f
-    elif spread >= (2.0 * tick_f - 1e-9):
-        cap = sb.best_ask - tick_f
+    if spread >= (3.0 * tick_f - 1e-9):
+        cap = round(sb.best_bid + tick_f, 6)
     else:
         cap = sb.best_bid
     return passive_buy_price(sb.best_bid, sb.best_ask, sb.price_increment, max_price=cap)
@@ -642,7 +640,8 @@ def enforce_risk_caps_and_plan(
             if pos.avg_cost > 0.0 and mid_px <= pos.avg_cost * (1.0 - MM_ADVERSE_BREAKEVEN_FRAC):
                 min_tp = max(pos.avg_cost - 1e-4, sb.best_bid + tick_f)
             else:
-                min_tp = max(pos.avg_cost + max(tick_f, 0.004) - 1e-4, sb.best_bid + tick_f)
+                min_spread_step = 0.002 if tick_f <= 0.001 else 0.004
+                min_tp = max(pos.avg_cost + max(tick_f, min_spread_step) - 1e-4, sb.best_bid + tick_f)
             sell_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=min_tp)
             if not sell_px:
                 continue
@@ -931,7 +930,7 @@ def enforce_risk_caps_and_plan(
             and pos.avg_cost < 0.40
             and pos.mark_price is not None
             and sb.best_bid >= pos.avg_cost * 1.25
-            and pos.mark_price < sb.best_bid * 0.82
+            and pos.mark_price < sb.best_bid * 0.92
         ):
             safe_usd_5 = _vwap_depth_cap_usd(sb, 0.05, safety_factor=1.0)
             if safe_usd_5 is not None and safe_usd_5 > 0.0:
@@ -1358,12 +1357,14 @@ def enforce_risk_caps_and_plan(
                 continue
             if m_mm.volume_24h < 40_000.0:
                 continue
+            if "manchester-united" in m_mm.slug and now_ts >= datetime(2027, 1, 2, 10, 30, 0, tzinfo=timezone.utc).timestamp():
+                continue
             if m_mm.one_day_change is not None and abs(m_mm.one_day_change) > 0.12:
                 continue
             spread = sb_mm.best_ask - sb_mm.best_bid
             mid = 0.5 * (sb_mm.best_bid + sb_mm.best_ask)
             min_sp = 0.001 if (float(sb_mm.price_increment) <= 0.001 and m_mm.volume_24h >= 50_000.0) else 0.004
-            if not (0.75 <= mid <= 0.965 and min_sp <= spread <= 0.025):
+            if not (0.75 <= mid <= 0.970 and min_sp <= spread <= 0.025):
                 continue
             lp_mm = _mm_target_bid_price(sb_mm)
             if lp_mm is None:
