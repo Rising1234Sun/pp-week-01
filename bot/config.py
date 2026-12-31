@@ -75,7 +75,6 @@ MM_WHITELIST: dict[str, str] = {
     "will-franois-hollande-win-the-2027-french-presidential-election": "NO",
     "will-jean-luc-mlenchon-win-the-2027-french-presidential-election": "NO",
     "will-jon-ossoff-win-the-2028-us-presidential-election": "NO",
-    "will-satoshi-move-any-bitcoin-by-june-30-2027": "NO",
 }
 
 # 经核查存在结算规则争议、主观裁决、高方差赌博或极薄盘口风险的硬排除清单
@@ -378,10 +377,8 @@ PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
         "will-bitcoin-reach-52k-december-28-january-3-2027": AnchorSpec("NO", 0.42, 0.028, 1, "convex"),
         "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("NO", 0.78, 0.20, 1, "catalyst"),
         "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.16, 1, "catalyst"),
-        "cuban-regime-falls-by-january-31-2027": AnchorSpec("NO", 0.985, 0.12, 2, "catalyst"),
         "will-bitcoin-dip-to-47pt5k-in-december-2026-from-december-24": AnchorSpec("YES", 0.28, 0.025, 2, "convex"),
         "will-bitcoin-reach-55k-in-december-2026": AnchorSpec("NO", 0.985, 0.16, 2, "catalyst"),
-        "miguel-diaz-canel-out-as-leader-of-cuba-by-january-31-2027": AnchorSpec("NO", 0.92, 0.04, 3, "catalyst"),
         "will-openai-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("YES", 0.993, 0.11, 3, "alpha"),
         "will-google-have-the-best-ai-model-at-the-end-of-december-2026": AnchorSpec("NO", 0.993, 0.11, 3, "alpha"),
         "will-ethereum-reach-1800-in-december-2026": AnchorSpec("NO", 0.996, 0.10, 4, "alpha"),
