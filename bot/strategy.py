@@ -932,15 +932,20 @@ def enforce_risk_caps_and_plan(
             and pos.mark_price is not None
             and sb.best_bid >= pos.avg_cost * 1.25
             and pos.mark_price < sb.best_bid * 0.82
-            and not has_open_sell
         ):
             safe_usd_5 = _vwap_depth_cap_usd(sb, 0.05, safety_factor=1.0)
             if safe_usd_5 is not None and safe_usd_5 > 0.0:
-                safe_sh = max(500.0, safe_usd_5 / max(0.01, sb.best_bid))
+                # 保留至少 50% 凸性核心底仓继续博弈翻倍，仅对超出部分做 0 费被动减仓解锁现金与 VWAP 标价
+                safe_sh = max(500.0, pos.qty * 0.50, safe_usd_5 / max(0.01, sb.best_bid))
                 excess_sh = pos.qty - safe_sh
+                open_sells_c = open_sell_orders_by_sym.get(sym, [])
+                open_sell_qty_c = sum(max(0.0, float(so.get("qty") or 0.0) - float(so.get("filled_qty") or 0.0)) for so in open_sells_c)
                 if excess_sh >= max(MIN_ORDER_QTY, sb.min_qty) and (excess_sh * sb.best_ask) >= MIN_ORDER_NOTIONAL_USD:
                     trim_px = passive_sell_price(sb.best_bid, sb.best_ask, sb.price_increment, min_price=round(sb.best_bid + float(sb.price_increment), 6))
-                    if trim_px:
+                    if trim_px and (not has_open_sell or open_sell_qty_c > excess_sh * 1.15):
+                        for so in open_sells_c:
+                            if so.get("id"):
+                                actions.append(PlannedAction(kind="CANCEL", symbol=sym, reason="convex_vwap_trim_resize", order_id=str(so["id"])))
                         actions.append(
                             PlannedAction(
                                 kind="SELL_LIMIT",
