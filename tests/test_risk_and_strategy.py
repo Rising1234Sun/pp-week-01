@@ -1045,7 +1045,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         buys_j2 = [a for a in acts_i_j2 if a.kind == "BUY_LIMIT" and a.symbol == m_iran_j2.yes.symbol]
         self.assertEqual(len(buys_j2), 1)
         self.assertEqual(buys_j2[0].limit_price, "0.9")
-        self.assertLessEqual(buys_j2[0].qty * float(buys_j2[0].limit_price), 102_750.0 * 0.141)
+        self.assertLessEqual(buys_j2[0].qty * float(buys_j2[0].limit_price), 102_750.0 * 0.071)
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
