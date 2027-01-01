@@ -374,6 +374,7 @@ PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
     bypass_vwap_cap=True,
     dd_freeze_frac=-0.10,
     anchors={
+        "israel-x-iran-ceasefire-continues-through-january-2-2027": AnchorSpec("YES", 0.965, 0.14, 1, "catalyst"),
         "will-bitcoin-reach-52k-december-28-january-3-2027": AnchorSpec("NO", 0.42, 0.028, 1, "convex"),
         "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("NO", 0.78, 0.20, 1, "catalyst"),
         "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.16, 1, "catalyst"),

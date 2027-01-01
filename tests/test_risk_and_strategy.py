@@ -1025,6 +1025,28 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         )
         self.assertFalse(any(a.symbol == m_manu.no.symbol and a.kind == "BUY_LIMIT" for a in acts_manu_blocked))
 
+        # 7. V10.19 Split 7-8 伊朗 1/2 停火收敛催化（伊朗时间 1/2 23:59 = 20:29Z，早于截稿 3.3h）：仅 Desk I 限仓 <=14%，堡垒 J 严格隔离
+        m_iran_j2 = make_market(
+            "israel-x-iran-ceasefire-continues-through-january-2-2027",
+            "Israel x Iran ceasefire continues through January 2, 2027?",
+            0.90, 0.91, 0.09, 0.10, tick="0.01", vol_24h=320_000.0,
+            yes_bids=((0.90, 6000.0), (0.89, 15000.0), (0.88, 6000.0)),
+            end_iso="2027-01-03T04:59:00Z",
+        )
+        self.assertEqual(evaluate_opportunities([m_iran_j2], {}, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS), [])
+        opps_i_j2 = evaluate_opportunities([m_iran_j2], {}, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
+        self.assertEqual([(o.slug, o.side) for o in opps_i_j2], [(m_iran_j2.slug, "YES")])
+        acts_i_j2 = enforce_risk_caps_and_plan(
+            equity=102_750.0, cash=100_000.0, positions={}, open_orders=[],
+            markets=[m_iran_j2], opportunities=opps_i_j2, crypto_snaps={},
+            regime="DEPLOY", window_fills=480, state={}, now_ts=post_j_ts,
+            profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
+        )
+        buys_j2 = [a for a in acts_i_j2 if a.kind == "BUY_LIMIT" and a.symbol == m_iran_j2.yes.symbol]
+        self.assertEqual(len(buys_j2), 1)
+        self.assertEqual(buys_j2[0].limit_price, "0.9")
+        self.assertLessEqual(buys_j2[0].qty * float(buys_j2[0].limit_price), 102_750.0 * 0.141)
+
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
         orders = [{"id": f"o{i}", "client_order_id": f"mf1.deadbeef.{i}", "status": "filled"} for i in range(320)]
