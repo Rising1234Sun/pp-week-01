@@ -503,6 +503,60 @@ def _vwap_depth_cap_usd(sb: SideBook | None, max_slip_frac: float, safety_factor
     return max_safe_usd_for_vwap_slip(sb.bids, max_slip_frac, safety_factor=safety_factor)
 
 
+def _eval_smart_cross(
+    *,
+    opp: Opportunity,
+    opp_sb: SideBook | None,
+    profile: StrategyProfile,
+    equity: float,
+    waited: float,
+    cur_max_lp: float,
+    need_fast_compliance_fills: bool,
+    last_cross_ts: float,
+    now_ts: float,
+    chasing_up: bool = False,
+) -> tuple[bool, bool, bool, str, float]:
+    """评估在途买单是否符合智能轻跨条件（含突破追价直跨，杜绝上涨行情无限被动追价错失主升浪）。"""
+    q_ask = quantize_price(opp.best_ask, opp.price_increment, round_up=True)
+    q_ask_f = float(q_ask)
+    if profile.passive_only or q_ask_f <= cur_max_lp + 1e-9:
+        return False, False, False, q_ask, q_ask_f
+
+    taker_f = taker_fee_per_share(q_ask_f)
+    net_cross_edge = opp.fair_prob - q_ask_f - taker_f
+    spread = opp.best_ask - opp.best_bid
+    cross_ready = (now_ts - last_cross_ts) >= REPRICE_COOLDOWN_SEC
+
+    allow_bond_cross = (
+        opp.best_ask >= ULTRA_SAFE_CROSS_PRICE
+        and net_cross_edge >= 0.0008
+        and (waited >= ULTRA_SAFE_WAIT_SEC or need_fast_compliance_fills)
+    )
+
+    vcap_cross = None if opp.risk_tier == "convex" else _vwap_depth_cap_usd(opp_sb, 0.035)
+    min_cross_depth = min(equity * 0.05, max(MIN_ORDER_NOTIONAL_USD * 4.0, equity * opp.target_frac * 0.45))
+    min_wait_cat = 60.0 if chasing_up else float(ALPHA_CROSS_WAIT_SEC)
+
+    allow_alpha_cross = (
+        cross_ready
+        and opp.risk_tier in ("alpha", "catalyst", "convex", "quant_crypto", "wave2")
+        and waited >= (min_wait_cat if opp.risk_tier in ("catalyst", "convex") else float(ALPHA_CROSS_WAIT_SEC))
+        and spread <= ((0.020 if opp.risk_tier == "catalyst" else (0.015 if opp.risk_tier == "convex" else ALPHA_CROSS_MAX_SPREAD)) + 1e-9)
+        and net_cross_edge >= (0.025 if opp.risk_tier in ("catalyst", "convex") else ALPHA_CROSS_MIN_NET_EDGE)
+        and net_cross_edge >= (2.0 if opp.risk_tier in ("catalyst", "convex") else 2.5) * taker_f
+        and (vcap_cross is None or vcap_cross >= min_cross_depth)
+    )
+    allow_convex_cross = (
+        cross_ready
+        and opp.risk_tier == "convex"
+        and waited >= min_wait_cat
+        and spread <= 0.025 + 1e-9
+        and q_ask_f <= min(0.35, opp.fair_prob * 0.85) + 1e-9
+        and net_cross_edge >= max(0.045, 2.0 * taker_f)
+    )
+    return allow_bond_cross, allow_alpha_cross, allow_convex_cross, q_ask, q_ask_f
+
+
 def enforce_risk_caps_and_plan(
     *,
     equity: float,
@@ -1085,9 +1139,24 @@ def enforce_risk_caps_and_plan(
                 should_cancel = True
                 cancel_reason = "vwap_depth_thinned"
             # 已挂出的 0 费 Maker 买单，当卖一向下回踩至 lp 时会以 0% 费自动成交，绝不撤单逃跑；仅向上追价
+            # V10.25 关键修复：若上涨突破追价时已满足智能轻跨条件，跳过被动 reprice_chase_bid 直接交由第 5 节执行 upgrade_smart_cross，杜绝赢家盘口无限被动追空（逆向选择）
             elif (desired_px - lp) >= (reprice_step - 1e-9) and (now_ts - last_rp) >= REPRICE_COOLDOWN_SEC:
-                should_cancel = True
-                cancel_reason = "reprice_chase_bid"
+                waited_c = now_ts - first_quoted_map.get(sym, now_ts)
+                b_ok, a_ok, c_ok, _, _ = _eval_smart_cross(
+                    opp=opp,
+                    opp_sb=opp_sb,
+                    profile=profile,
+                    equity=equity,
+                    waited=waited_c,
+                    cur_max_lp=lp,
+                    need_fast_compliance_fills=(window_fills < MIN_FILLS_TARGET),
+                    last_cross_ts=reprice_ts_map.get(f"{sym}:cross", 0.0),
+                    now_ts=now_ts,
+                    chasing_up=True,
+                )
+                if not (b_ok or a_ok or c_ok):
+                    should_cancel = True
+                    cancel_reason = "reprice_chase_bid"
             elif not profile.passive_only and lp >= opp.best_ask and opp.best_ask < ULTRA_SAFE_CROSS_PRICE and (opp.fair_prob - opp.best_ask - taker_fee_per_share(opp.best_ask)) < ALPHA_CROSS_MIN_NET_EDGE:
                 should_cancel = True
                 cancel_reason = "would_cross_low_edge"
@@ -1214,39 +1283,22 @@ def enforce_risk_caps_and_plan(
             first_q = first_quoted_map.get(opp.symbol, now_ts)
             waited = now_ts - first_q
             cur_max_lp = max(float(o.get("limit_price") or 0.0) for o in existing_open)
-            q_ask = quantize_price(opp.best_ask, opp.price_increment, round_up=True)
-            q_ask_f = float(q_ask)
-            taker_f = taker_fee_per_share(q_ask_f)
-            net_cross_edge = opp.fair_prob - q_ask_f - taker_f
+            desired_px_s = _anchor_passive_buy_price(opp, profile.passive_only)
+            tick_s = float(opp.price_increment)
+            reprice_step_s = tick_s if tick_s >= 0.01 else (2.0 * tick_s)
+            chasing_up_s = (desired_px_s is not None) and ((float(desired_px_s) - cur_max_lp) >= (reprice_step_s - 1e-9))
 
-            allow_bond_cross = (
-                not profile.passive_only
-                and opp.best_ask >= ULTRA_SAFE_CROSS_PRICE
-                and net_cross_edge >= 0.0008
-                and q_ask_f > cur_max_lp + 1e-9
-                and (waited >= ULTRA_SAFE_WAIT_SEC or need_fast_compliance_fills)
-            )
-            vcap_cross = _vwap_depth_cap_usd(opp_sb, 0.035)
-            allow_alpha_cross = (
-                not profile.passive_only
-                and opp.risk_tier in ("alpha", "catalyst", "convex", "quant_crypto", "wave2")
-                and waited >= ALPHA_CROSS_WAIT_SEC
-                and (opp.best_ask - opp.best_bid) <= ((0.020 if opp.risk_tier == "catalyst" else (0.010 if opp.risk_tier == "convex" else ALPHA_CROSS_MAX_SPREAD)) + 1e-9)
-                and net_cross_edge >= (0.025 if opp.risk_tier in ("catalyst", "convex") else ALPHA_CROSS_MIN_NET_EDGE)
-                and net_cross_edge >= 2.5 * taker_f
-                and q_ask_f > cur_max_lp + 1e-9
-                and (vcap_cross is None or vcap_cross >= equity * 0.05)
-                and (now_ts - reprice_ts_map.get(opp.symbol, 0.0)) >= REPRICE_COOLDOWN_SEC
-            )
-            allow_convex_cross = (
-                not profile.passive_only
-                and opp.risk_tier == "convex"
-                and waited >= ALPHA_CROSS_WAIT_SEC
-                and (opp.best_ask - opp.best_bid) <= 0.025 + 1e-9
-                and q_ask_f <= min(0.35, opp.fair_prob * 0.80) + 1e-9
-                and net_cross_edge >= 0.08
-                and q_ask_f > cur_max_lp + 1e-9
-                and (now_ts - reprice_ts_map.get(opp.symbol, 0.0)) >= REPRICE_COOLDOWN_SEC
+            allow_bond_cross, allow_alpha_cross, allow_convex_cross, q_ask, q_ask_f = _eval_smart_cross(
+                opp=opp,
+                opp_sb=opp_sb,
+                profile=profile,
+                equity=equity,
+                waited=waited,
+                cur_max_lp=cur_max_lp,
+                need_fast_compliance_fills=need_fast_compliance_fills,
+                last_cross_ts=reprice_ts_map.get(f"{opp.symbol}:cross", 0.0),
+                now_ts=now_ts,
+                chasing_up=chasing_up_s,
             )
             if allow_bond_cross or allow_alpha_cross or allow_convex_cross:
                 rem_total = sum(max(0.0, float(o.get("qty") or 0) - float(o.get("filled_qty") or 0)) for o in existing_open)
@@ -1270,6 +1322,7 @@ def enforce_risk_caps_and_plan(
                     )
                     first_quoted_map[opp.symbol] = now_ts
                     reprice_ts_map[opp.symbol] = now_ts
+                    reprice_ts_map[f"{opp.symbol}:cross"] = now_ts
                 continue
 
             # 凸性单受 volume_cap 限制时仅维持 1 笔队首单，避免重复刷单；其余主线允许最多 2 笔拆单补满

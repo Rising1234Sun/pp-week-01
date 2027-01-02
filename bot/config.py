@@ -52,7 +52,7 @@ FINAL_LOCK_SEC = 600              # 截稿前 10 分钟清空未成交挂单并�
 REPRICE_COOLDOWN_SEC = 90         # 单合约挂单改价冷却（90s 快速跟价同时保护共享 IP 60单/10分钟限频桶）
 ULTRA_SAFE_CROSS_PRICE = 0.990    # 极高确定性短债微跨门槛
 ULTRA_SAFE_WAIT_SEC = 900         # 极高确定性短债超时阈值
-ALPHA_CROSS_WAIT_SEC = 180        # 非纯被动模式超时轻跨阈值（3分钟未成即轻跨防踏空）
+ALPHA_CROSS_WAIT_SEC = 120        # 非纯被动模式超时轻跨阈值（2分钟未成即轻跨防踏空）
 ALPHA_CROSS_MIN_NET_EDGE = 0.015  # 超时轻跨最低扣费后净优势 (1.5%)
 ALPHA_CROSS_MAX_SPREAD = 0.006    # 仅允许窄点差（<=0.6¢）轻跨，彻底杜绝宽点差自损
 LEGACY_CUBA_PASSIVE_WAIT_SEC = 900  # A号清古巴旧仓：先零费挂卖 15 分钟，未成再市价清零
@@ -266,13 +266,13 @@ PROFILE_ALPHA_CLEAN_SPRINT = StrategyProfile(
     wave2_min_mid=0.965,
     dd_freeze_frac=-0.15,
     anchors={
-        "iran-leadership-change-by-january-31-2027": AnchorSpec("YES", 0.80, 0.14, 1, "catalyst"),
-        "will-the-iranian-regime-fall-by-march-31-2027": AnchorSpec("YES", 0.14, 0.08, 1, "convex"),
-        "will-bitcoin-dip-to-46k-december-28-january-3-2027": AnchorSpec("YES", 0.70, 0.05, 1, "catalyst"),
-        "will-bitcoin-dip-to-42pt5k-in-january-2027": AnchorSpec("YES", 0.68, 0.14, 2, "catalyst"),
-        "will-bitcoin-dip-to-40k-in-january-2027": AnchorSpec("YES", 0.45, 0.07, 2, "catalyst"),
-        "will-bitcoin-dip-to-44k-december-28-january-3-2027": AnchorSpec("YES", 0.26, 0.02, 2, "convex"),
-        "us-iran-hormuz-agreement-by-january-31-2027": AnchorSpec("NO", 0.985, 0.07, 3, "catalyst"),
+        "iran-leadership-change-by-january-31-2027": AnchorSpec("YES", 0.78, 0.12, 1, "catalyst"),
+        "will-the-iranian-regime-fall-by-march-31-2027": AnchorSpec("YES", 0.14, 0.07, 1, "convex"),
+        "will-bitcoin-dip-to-46k-december-28-january-3-2027": AnchorSpec("YES", 0.77, 0.08, 1, "catalyst"),
+        "will-bitcoin-dip-to-42pt5k-in-january-2027": AnchorSpec("YES", 0.69, 0.14, 2, "catalyst"),
+        "will-bitcoin-dip-to-40k-in-january-2027": AnchorSpec("YES", 0.49, 0.10, 2, "catalyst"),
+        "will-bitcoin-dip-to-44k-december-28-january-3-2027": AnchorSpec("YES", 0.28, 0.035, 2, "convex"),
+        "us-iran-hormuz-agreement-by-january-31-2027": AnchorSpec("NO", 0.985, 0.08, 3, "catalyst"),
         "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.988, 0.20, 4, "alpha"),
         "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.982, 0.14, 4, "alpha"),
         "cuban-regime-falls-in-2026": AnchorSpec("NO", 0.993, 0.12, 4, "alpha"),
@@ -385,12 +385,12 @@ PROFILE_ALPHA_STRIKER_CORRIDOR = StrategyProfile(
     bypass_vwap_cap=False,
     dd_freeze_frac=-0.15,
     anchors={
-        "iran-leadership-change-by-january-31-2027": AnchorSpec("NO", 0.50, 0.06, 1, "catalyst"),
-        "will-bitcoin-dip-to-40k-in-january-2027": AnchorSpec("NO", 0.78, 0.16, 1, "catalyst"),
-        "will-bitcoin-dip-to-42pt5k-in-january-2027": AnchorSpec("NO", 0.60, 0.11, 2, "catalyst"),
-        "will-bitcoin-dip-to-44k-december-28-january-3-2027": AnchorSpec("NO", 0.94, 0.06, 2, "catalyst"),
-        "will-bitcoin-dip-to-46k-december-28-january-3-2027": AnchorSpec("NO", 0.62, 0.025, 2, "catalyst"),
-        "iran-leadership-change-by-march-31-2027": AnchorSpec("NO", 0.45, 0.015, 3, "catalyst"),
+        "iran-leadership-change-by-january-31-2027": AnchorSpec("NO", 0.44, 0.10, 1, "catalyst"),
+        "will-bitcoin-dip-to-40k-in-january-2027": AnchorSpec("NO", 0.67, 0.10, 1, "catalyst"),
+        "will-bitcoin-dip-to-42pt5k-in-january-2027": AnchorSpec("NO", 0.48, 0.08, 2, "catalyst"),
+        "will-bitcoin-dip-to-44k-december-28-january-3-2027": AnchorSpec("NO", 0.86, 0.05, 2, "catalyst"),
+        "will-bitcoin-dip-to-46k-december-28-january-3-2027": AnchorSpec("NO", 0.36, 0.025, 2, "catalyst"),
+        "iran-leadership-change-by-march-31-2027": AnchorSpec("NO", 0.35, 0.04, 3, "catalyst"),
         "will-bitcoin-reach-52k-december-28-january-3-2027": AnchorSpec("NO", 0.42, 0.028, 3, "convex"),
         "will-bitcoin-reach-52pt5k-in-december-2026": AnchorSpec("NO", 0.78, 0.20, 4, "catalyst"),
         "eu-country-blames-russia-for-new-sabotage-attack-by-december-31-2026-20261119": AnchorSpec("NO", 0.85, 0.16, 4, "catalyst"),

@@ -1055,9 +1055,9 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         m_btc46 = make_market(
             "will-bitcoin-dip-to-46k-december-28-january-3-2027",
             "Will Bitcoin dip to $46,000 December 28-January 3?",
-            0.52, 0.53, 0.47, 0.48, tick="0.01", vol_24h=78_000.0,
-            yes_bids=((0.52, 5000.0), (0.50, 5000.0)),
-            no_bids=((0.47, 5000.0), (0.45, 5000.0)),
+            0.68, 0.69, 0.31, 0.32, tick="0.01", vol_24h=89_000.0,
+            yes_bids=((0.68, 4500.0), (0.66, 4500.0)),
+            no_bids=((0.31, 4500.0), (0.29, 4500.0)),
             end_iso="2027-01-04T05:00:00Z",
         )
         self.assertEqual(evaluate_opportunities([m_khamenei, m_regime_mar, m_btc46], {}, split8_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS), [])
@@ -1072,6 +1072,35 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             ("iran-leadership-change-by-january-31-2027", "NO"),
             ("will-bitcoin-dip-to-46k-december-28-january-3-2027", "NO"),
         })
+        # V10.25 关键回归测试：上涨突破追价时严禁被 reprice_chase_bid 无限饿死，必须直接升级 upgrade_smart_cross 吃卖一防逆向选择
+        st_v25 = {
+            "first_quoted_at": {m_btc46.yes.symbol: split8_ts - 90.0},
+            "last_reprice_at": {m_btc46.yes.symbol: split8_ts - 95.0},
+        }
+        acts_v25 = enforce_risk_caps_and_plan(
+            equity=100_000.0,
+            cash=95_000.0,
+            positions={},
+            open_orders=[{
+                "id": "ord_chase_46k",
+                "symbol": m_btc46.yes.symbol,
+                "side": "buy",
+                "qty": "4000",
+                "filled_qty": "0",
+                "limit_price": "0.65",
+            }],
+            markets=[m_btc46],
+            opportunities=[o for o in opps_f8 if o.slug == "will-bitcoin-dip-to-46k-december-28-january-3-2027"],
+            crypto_snaps={},
+            regime="DEPLOY",
+            window_fills=500,
+            state=st_v25,
+            now_ts=split8_ts,
+            profile=PROFILE_ALPHA_CLEAN_SPRINT,
+        )
+        self.assertTrue(any(a.kind == "CANCEL" and a.reason == "upgrade_smart_cross" for a in acts_v25))
+        self.assertTrue(any(a.kind == "BUY_LIMIT" and a.reason == "alpha_timeout_smart_cross" and a.limit_price == "0.69" for a in acts_v25))
+        self.assertFalse(any(a.reason == "reprice_chase_bid" for a in acts_v25))
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""
