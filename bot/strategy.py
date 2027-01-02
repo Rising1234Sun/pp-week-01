@@ -1132,6 +1132,9 @@ def enforce_risk_caps_and_plan(
             elif held_opp_usd >= equity * min(opp.target_frac, profile.max_single_event_frac):
                 should_cancel = True
                 cancel_reason = "target_cap_already_filled"
+            elif (held_opp_usd + rem_qty * lp) > max(MIN_ORDER_NOTIONAL_USD, equity * min(opp.target_frac, profile.max_single_event_frac) * 1.35):
+                should_cancel = True
+                cancel_reason = "order_oversized_vs_target"
             elif lp > opp.fair_prob - MIN_NET_EDGE_PASSIVE:
                 should_cancel = True
                 cancel_reason = "above_fair_cap"
@@ -1302,27 +1305,28 @@ def enforce_risk_caps_and_plan(
             )
             if allow_bond_cross or allow_alpha_cross or allow_convex_cross:
                 rem_total = sum(max(0.0, float(o.get("qty") or 0) - float(o.get("filled_qty") or 0)) for o in existing_open)
+                if rem_total < MIN_ORDER_QTY or (rem_total * q_ask_f) < MIN_ORDER_NOTIONAL_USD:
+                    continue
                 for o in existing_open:
                     if o.get("id"):
                         actions.append(PlannedAction(kind="CANCEL", symbol=opp.symbol, reason="upgrade_smart_cross", order_id=str(o["id"])))
-                if rem_total >= MIN_ORDER_QTY:
-                    cap_qty = (equity * MAX_SINGLE_ORDER_FRAC) / q_ask_f
-                    fill_qty = min(rem_total, cap_qty)
-                    actions.append(
-                        PlannedAction(
-                            kind="BUY_LIMIT",
-                            symbol=opp.symbol,
-                            reason="alpha_timeout_smart_cross" if (allow_alpha_cross or allow_convex_cross) else "ultra_safe_low_fee_cross",
-                            qty=fill_qty,
-                            limit_price=q_ask,
-                            est_price=q_ask_f,
-                            theme=opp.theme,
-                            slug=opp.slug,
-                        )
+                cap_qty = (equity * MAX_SINGLE_ORDER_FRAC) / q_ask_f
+                fill_qty = min(rem_total, cap_qty)
+                actions.append(
+                    PlannedAction(
+                        kind="BUY_LIMIT",
+                        symbol=opp.symbol,
+                        reason="alpha_timeout_smart_cross" if (allow_alpha_cross or allow_convex_cross) else "ultra_safe_low_fee_cross",
+                        qty=fill_qty,
+                        limit_price=q_ask,
+                        est_price=q_ask_f,
+                        theme=opp.theme,
+                        slug=opp.slug,
                     )
-                    first_quoted_map[opp.symbol] = now_ts
-                    reprice_ts_map[opp.symbol] = now_ts
-                    reprice_ts_map[f"{opp.symbol}:cross"] = now_ts
+                )
+                first_quoted_map[opp.symbol] = now_ts
+                reprice_ts_map[opp.symbol] = now_ts
+                reprice_ts_map[f"{opp.symbol}:cross"] = now_ts
                 continue
 
             # 凸性单受 volume_cap 限制时仅维持 1 笔队首单，避免重复刷单；其余主线允许最多 2 笔拆单补满
