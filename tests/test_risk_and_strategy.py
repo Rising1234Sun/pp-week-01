@@ -989,7 +989,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         self.assertGreater(trim_sells[0].qty, 10_000.0)
         self.assertLess(trim_sells[0].qty, 14_000.0)
 
-        # 6. V10.15 方案 B：7-tick 0.001 深盘零费做市（买一+1 tick 队首 0.914，卖一-1 tick 队首 0.919）+ 赛前自动避让
+        # 6. V10.15：7-tick 0.001 深盘零费做市（买一+1 tick 队首 0.914，卖一-1 tick 队首 0.919）+ 赛前自动避让（在启用 MM 的 QuantMM 轨道校验）
         m_manu = make_market(
             "will-manchester-united-be-relegated-from-premier-league-2026-27",
             "Will Manchester United be relegated from the Premier League?",
@@ -1001,7 +1001,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             equity=98_000.0, cash=78_000.0, positions={}, open_orders=[],
             markets=[m_manu], opportunities=[], crypto_snaps={},
             regime="DEPLOY", window_fills=200, state={}, now_ts=post_j_ts,
-            profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
+            profile=PROFILE_ALPHA_QUANT_MM,
         )
         manu_buys = [a for a in acts_manu_buy if a.symbol == m_manu.no.symbol and a.reason == "mm_zero_fee_passive_bid"]
         self.assertEqual(len(manu_buys), 1)
@@ -1011,7 +1011,7 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             positions={m_manu.no.symbol: Position(m_manu.no.symbol, 5000.0, "5000", 0.914, 4570.0, 0.913, 4565.0, -5.0)},
             open_orders=[], markets=[m_manu], opportunities=[], crypto_snaps={},
             regime="DEPLOY", window_fills=200, state={}, now_ts=post_j_ts,
-            profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
+            profile=PROFILE_ALPHA_QUANT_MM,
         )
         manu_sells = [a for a in acts_manu_sell if a.kind == "SELL_LIMIT" and a.symbol == m_manu.no.symbol]
         self.assertEqual(len(manu_sells), 1)
@@ -1021,11 +1021,11 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
             equity=98_000.0, cash=78_000.0, positions={}, open_orders=[],
             markets=[m_manu], opportunities=[], crypto_snaps={},
             regime="DEPLOY", window_fills=200, state={}, now_ts=pre_match_ts,
-            profile=PROFILE_ALPHA_STRIKER_CORRIDOR,
+            profile=PROFILE_ALPHA_QUANT_MM,
         )
         self.assertFalse(any(a.symbol == m_manu.no.symbol and a.kind == "BUY_LIMIT" for a in acts_manu_blocked))
 
-        # 7. V10.22 伊朗 1/2 停火止损清仓后严禁反手接飞刀：堡垒 J 与进攻 I 均不再开新仓
+        # 7. V10.22/V10.23：伊朗 1/2 停火严禁接飞刀 + Split 8 冲榜双轨（F 战时升级/BTC下破 vs I 辟谣修复）均正确发单且堡垒 J 严格隔离
         m_iran_j2 = make_market(
             "israel-x-iran-ceasefire-continues-through-january-2-2027",
             "Israel x Iran ceasefire continues through January 2, 2027?",
@@ -1035,6 +1035,43 @@ class TestHardRiskAssertionsV3(unittest.TestCase):
         )
         self.assertEqual(evaluate_opportunities([m_iran_j2], {}, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS), [])
         self.assertEqual(evaluate_opportunities([m_iran_j2], {}, post_j_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR), [])
+
+        split8_ts = datetime(2027, 1, 2, 13, 55, 0, tzinfo=timezone.utc).timestamp()
+        m_khamenei = make_market(
+            "iran-leadership-change-by-january-31-2027",
+            "Iran leadership change by January 31, 2027?",
+            0.668, 0.677, 0.323, 0.332, tick="0.001", vol_24h=2_850_000.0,
+            yes_bids=((0.668, 12000.0), (0.660, 15000.0)),
+            no_bids=((0.323, 12000.0), (0.315, 15000.0)),
+            end_iso="2027-02-01T04:59:00Z",
+        )
+        m_regime_mar = make_market(
+            "will-the-iranian-regime-fall-by-march-31-2027",
+            "Will the Iranian regime fall by March 31, 2027?",
+            0.057, 0.059, 0.941, 0.943, tick="0.001", vol_24h=815_000.0,
+            yes_bids=((0.057, 120000.0), (0.055, 120000.0)),
+            end_iso="2027-04-01T03:59:00Z",
+        )
+        m_btc46 = make_market(
+            "will-bitcoin-dip-to-46k-december-28-january-3-2027",
+            "Will Bitcoin dip to $46,000 December 28-January 3?",
+            0.52, 0.53, 0.47, 0.48, tick="0.01", vol_24h=78_000.0,
+            yes_bids=((0.52, 5000.0), (0.50, 5000.0)),
+            no_bids=((0.47, 5000.0), (0.45, 5000.0)),
+            end_iso="2027-01-04T05:00:00Z",
+        )
+        self.assertEqual(evaluate_opportunities([m_khamenei, m_regime_mar, m_btc46], {}, split8_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_FORTRESS), [])
+        opps_f8 = evaluate_opportunities([m_khamenei, m_regime_mar, m_btc46], {}, split8_ts, "DEPLOY", profile=PROFILE_ALPHA_CLEAN_SPRINT)
+        self.assertEqual({(o.slug, o.side) for o in opps_f8}, {
+            ("iran-leadership-change-by-january-31-2027", "YES"),
+            ("will-the-iranian-regime-fall-by-march-31-2027", "YES"),
+            ("will-bitcoin-dip-to-46k-december-28-january-3-2027", "YES"),
+        })
+        opps_i8 = evaluate_opportunities([m_khamenei, m_regime_mar, m_btc46], {}, split8_ts, "DEPLOY", profile=PROFILE_ALPHA_STRIKER_CORRIDOR)
+        self.assertEqual({(o.slug, o.side) for o in opps_i8}, {
+            ("iran-leadership-change-by-january-31-2027", "NO"),
+            ("will-bitcoin-dip-to-46k-december-28-january-3-2027", "NO"),
+        })
 
     def test_paginated_compliance_and_sandbox_entrypoint(self) -> None:
         """硬断言：全量分页标签无截断 + 卖单 0.01 步长向下取整 + main.py 双次输出字节级一致。"""

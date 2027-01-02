@@ -174,7 +174,7 @@ def evaluate_opportunities(
         is_explicit_post_win = (
             profile.allow_post_window_catalysts
             and m.slug in profile.anchors
-            and m.end_ts <= window_end_ts + 35.0 * 86400.0
+            and m.end_ts <= window_end_ts + 95.0 * 86400.0
         )
         if m.end_ts <= now_ts + 1800.0 or (m.end_ts > window_end_ts and not is_explicit_post_win):
             continue
@@ -1229,10 +1229,10 @@ def enforce_risk_caps_and_plan(
             vcap_cross = _vwap_depth_cap_usd(opp_sb, 0.035)
             allow_alpha_cross = (
                 not profile.passive_only
-                and opp.risk_tier in ("alpha", "catalyst", "quant_crypto", "wave2")
+                and opp.risk_tier in ("alpha", "catalyst", "convex", "quant_crypto", "wave2")
                 and waited >= ALPHA_CROSS_WAIT_SEC
-                and (opp.best_ask - opp.best_bid) <= ((0.020 if opp.risk_tier == "catalyst" else ALPHA_CROSS_MAX_SPREAD) + 1e-9)
-                and net_cross_edge >= (0.025 if opp.risk_tier == "catalyst" else ALPHA_CROSS_MIN_NET_EDGE)
+                and (opp.best_ask - opp.best_bid) <= ((0.020 if opp.risk_tier == "catalyst" else (0.010 if opp.risk_tier == "convex" else ALPHA_CROSS_MAX_SPREAD)) + 1e-9)
+                and net_cross_edge >= (0.025 if opp.risk_tier in ("catalyst", "convex") else ALPHA_CROSS_MIN_NET_EDGE)
                 and net_cross_edge >= 2.5 * taker_f
                 and q_ask_f > cur_max_lp + 1e-9
                 and (vcap_cross is None or vcap_cross >= equity * 0.05)
