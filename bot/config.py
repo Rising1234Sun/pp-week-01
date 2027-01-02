@@ -49,10 +49,10 @@ MM_ADVERSE_BREAKEVEN_FRAC = 0.03  # 做市库存浮亏达 3% 时卖单降至保�
 STOP_LOSS_CONFIRM_TICKS = 2       # 防薄盘口毛刺：连续 2 个周期确认才触发止损
 DAILY_DD_FREEZE_FRAC = -0.025     # 当日浮亏达 -2.5% 冻结新增中风险仓位
 FINAL_LOCK_SEC = 600              # 截稿前 10 分钟清空未成交挂单并锁仓合规
-REPRICE_COOLDOWN_SEC = 180        # 单合约挂单改价冷却（180s 保护共享 IP 60单/10分钟限频桶并防止无效追价）
+REPRICE_COOLDOWN_SEC = 90         # 单合约挂单改价冷却（90s 快速跟价同时保护共享 IP 60单/10分钟限频桶）
 ULTRA_SAFE_CROSS_PRICE = 0.990    # 极高确定性短债微跨门槛
 ULTRA_SAFE_WAIT_SEC = 900         # 极高确定性短债超时阈值
-ALPHA_CROSS_WAIT_SEC = 360        # 非纯被动模式超时轻跨阈值
+ALPHA_CROSS_WAIT_SEC = 180        # 非纯被动模式超时轻跨阈值（3分钟未成即轻跨防踏空）
 ALPHA_CROSS_MIN_NET_EDGE = 0.015  # 超时轻跨最低扣费后净优势 (1.5%)
 ALPHA_CROSS_MAX_SPREAD = 0.006    # 仅允许窄点差（<=0.6¢）轻跨，彻底杜绝宽点差自损
 LEGACY_CUBA_PASSIVE_WAIT_SEC = 900  # A号清古巴旧仓：先零费挂卖 15 分钟，未成再市价清零
@@ -266,12 +266,12 @@ PROFILE_ALPHA_CLEAN_SPRINT = StrategyProfile(
     wave2_min_mid=0.965,
     dd_freeze_frac=-0.15,
     anchors={
-        "iran-leadership-change-by-january-31-2027": AnchorSpec("YES", 0.78, 0.13, 1, "catalyst"),
+        "iran-leadership-change-by-january-31-2027": AnchorSpec("YES", 0.80, 0.14, 1, "catalyst"),
         "will-the-iranian-regime-fall-by-march-31-2027": AnchorSpec("YES", 0.14, 0.08, 1, "convex"),
-        "will-bitcoin-dip-to-46k-december-28-january-3-2027": AnchorSpec("YES", 0.64, 0.035, 1, "catalyst"),
-        "will-bitcoin-dip-to-42pt5k-in-january-2027": AnchorSpec("YES", 0.64, 0.11, 2, "catalyst"),
-        "will-bitcoin-dip-to-40k-in-january-2027": AnchorSpec("YES", 0.42, 0.055, 2, "catalyst"),
-        "will-bitcoin-dip-to-44k-december-28-january-3-2027": AnchorSpec("YES", 0.24, 0.015, 2, "convex"),
+        "will-bitcoin-dip-to-46k-december-28-january-3-2027": AnchorSpec("YES", 0.70, 0.05, 1, "catalyst"),
+        "will-bitcoin-dip-to-42pt5k-in-january-2027": AnchorSpec("YES", 0.68, 0.14, 2, "catalyst"),
+        "will-bitcoin-dip-to-40k-in-january-2027": AnchorSpec("YES", 0.45, 0.07, 2, "catalyst"),
+        "will-bitcoin-dip-to-44k-december-28-january-3-2027": AnchorSpec("YES", 0.26, 0.02, 2, "convex"),
         "us-iran-hormuz-agreement-by-january-31-2027": AnchorSpec("NO", 0.985, 0.07, 3, "catalyst"),
         "israel-x-iran-ceasefire-continues-through-december-31-415": AnchorSpec("YES", 0.988, 0.20, 4, "alpha"),
         "will-the-us-invade-cuba-in-2026": AnchorSpec("NO", 0.982, 0.14, 4, "alpha"),
